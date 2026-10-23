@@ -56,6 +56,7 @@ test('정상 흐름: 범위 → 해석 → 비평 → 렌더, 상태 기록', ()
   const { dir } = fixture(); const agent = fakeAgent();
   const r = go(dir, agent);
   assert.equal(r.ok, true);
+  for (const call of agent.calls) assert.ok(call.spec.role.includes('한 문장에는 한 가지 내용'));
   const plan = JSON.parse(readFileSync(join(dir, 'workplan.json'), 'utf8'));
   assert.equal(plan.schemaVersion, 2); assert.equal(plan.findings.length, 1); assert.equal(plan.tasks[0].changeKind, 'new-page');
   for (const f of ['review.html', 'WORKPLAN.md', 'WORKPLAN.html', 'scope.json']) assert.ok(existsSync(join(dir, f)), f);

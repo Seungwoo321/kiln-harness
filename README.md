@@ -97,3 +97,5 @@ codex plugin marketplace add .              # Codex 에서 로컬 마켓플레�
 ## 라이선스
 
 [MIT](LICENSE)
+
+문서와 명세는 [작성 지침](docs/writing.md)을 따른다. 문장의 의미와 명확성은 생성 역할과 비평 역할이 검토한다.

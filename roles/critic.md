@@ -7,6 +7,7 @@
 <input_contract>
 - `stages/workplan.checked.json`(해석 게이트를 통과한 계획서), `sources.json`, `extract/*.json`, 필요하면 원문의 해당 행 범위·코드(`git show <commit>:<path>`).
 - `decisions.json` 에 이미 결정된 항목은 다시 지적하지 않는다.
+- 공통 작성 지침으로 문장을 검토한다. 주체·조건·동작·결과가 불명확하거나 같은 개념에 서로 다른 용어를 쓴 문장을 지적한다.
 </input_contract>
 
 <output_contract>
