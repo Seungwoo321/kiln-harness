@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { validate } from './validate.mjs';
+import { validate } from '../profiles/fe-workplan/validate.mjs';
 import { register } from './register.mjs';
 import { extract } from './extract.mjs';
 import { applyQuestionVerdicts } from './lib/pipeline.mjs';
-import { levelBlock, parseLevel, tierOf } from './lib/levels.mjs';
+import { parseLevel, tierOf } from './lib/levels.mjs';
+import { levelBlock } from '../profiles/fe-workplan/levels.mjs';
 
 const PLAN = '<html><body>\n<h1 id="a">내보내기 설정</h1>\n<p>형식 4종: CSV PDF XLSX JSON</p>\n<p>JSON 옵션: 들여쓰기, 인코딩</p>\n</body></html>\n';
 const CONTRACT = '# 계약\n\n## ExportFormat\n\nCSV, PDF, XLSX, JSON.\n\n## option_schema\n\n서버가 내려준다.\n';
@@ -25,7 +26,7 @@ function fixture() {
   return dir;
 }
 const base = (over = {}) => ({
-  title: 'T', summary: 'S', newFiles: [],
+  title: 'T', summary: 'S', newFiles: [{ file: 'src/a.tsx', reason: '새 화면' }],
   surfaces: [{ id: 'S1', title: '화면', entry: '/x', change: 'new', sourceRefs: ref }], excluded: [{ title: '계약', reason: '입력', sourceRefs: [specRef] }],
   requirements: [{ id: 'R1', surface: 'S1', statement: '형식 4종', acceptance: ['a'], basis: 'source', sourceRefs: ref }],
   states: [{ id: 'ST1', surface: 'S1', region: 'r', state: 's', condition: 'c', display: 'd', basis: 'source', sourceRefs: ref }],
@@ -41,7 +42,7 @@ const errs = (level, over, mutate) => {
   return validate(dir, plan);
 };
 const fitted = (over = {}) => ({ id: 'D-F1', kind: 'fitted', statement: 'JSON 옵션은 indent·encoding', rationale: '기획 L3-4 의 옵션 문구에 맞췄다', sourceRefs: ref, alternatives: [{ option: '옵션 없음', whyNot: '기획이 옵션을 말한다' }], ...over });
-const blocking = (over = {}) => ({ id: 'Q1', kind: 'confirm', claimType: 'wrong', evidence: '두 원본이 서로 배타적', to: 'backend', question: '저장 방식이 둘 다 성립하지 않는다', options: [], assumption: '-', impact: ['R1'], sourceRefs: ref, blocking: true, blockedReason: '어느 쪽으로도 계약을 만족시킬 수 없다', triedFits: [{ option: 'A', whyNot: '계약 위반' }, { option: 'B', whyNot: '기획 위반' }], ...over });
+const blocking = (over = {}) => ({ id: 'Q1', kind: 'confirm', claimType: 'wrong', evidence: '두 원본이 서로 배타적', to: 'backend', question: '저장 방식이 둘 다 성립하지 않는다', options: [], whyExternal: '어느 원본도 정하지 않아 담당자만 정할 수 있다', assumption: '-', impact: ['R1'], sourceRefs: ref, blocking: true, blockedReason: '어느 쪽으로도 계약을 만족시킬 수 없다', triedFits: [{ option: 'A', whyNot: '계약 위반' }, { option: 'B', whyNot: '기획 위반' }], ...over });
 
 test('수준 파싱: 0~10 정수만, 구간은 fit(0-3) standard(4-6) strict(7-10)', () => {
   assert.equal(parseLevel('0'), 0); assert.equal(parseLevel(10), 10);

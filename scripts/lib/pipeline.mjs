@@ -12,17 +12,20 @@ import { register, canonical, sha256, previousDir } from '../register.mjs';
 import { buildLineage } from '../lineage.mjs';
 import { buildCatalog, catalogText } from '../catalog.mjs';
 import { extract } from '../extract.mjs';
-import { validate } from '../validate.mjs';
-import { render } from '../render.mjs';
-import { renderReview } from '../render-review.mjs';
-import { readDecisions } from '../decide.mjs';
+import { readDecisions, indexItems } from '../decide.mjs';
+import { readOpinions, writeOpinions, pendingOpinions, effectiveDecisions, disagreed, opinionKey, opinionViolations, opinionPrompt } from './second-opinion.mjs';
 import { runAgent as realRunAgent } from './runner.mjs';
 import { createLive, createTicker, logLine } from './live.mjs';
-import { DEFAULT_LEVEL, parseLevel, levelBlock } from './levels.mjs';
+import { DEFAULT_LEVEL, parseLevel } from './levels.mjs';
+import { loadProfile, profileForPlan, decidableSections } from './profile.mjs';
+import { readUpstream, inheritConditions, upstreamBrief } from './upstream.mjs';
+import { scopeConditionViolations, planConditionViolations, carryConditions, conditionBrief } from './conditions.mjs';
+import { DEFAULTS as TRIAGE_DEFAULTS, itemIds, latestSnapshot, snapshotRun, buildDelta, guardrails, triageViolations, preservedViolations, criticScope, mergeFindings, numberFindings } from './triage.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const STAGES = ['scope', 'interpret', 'critic'];
-const DERIVED = ['stages', 'session.json', 'scope.json', 'workplan.json', 'WORKPLAN.md', 'WORKPLAN.html', 'review.html'];
+const DERIVED = ['stages', 'session.json', 'scope.json', 'workplan.json']; // 프로파일 산출물(profile.derived)도 함께 지운다
+const ENGINE_ROLES = ['triage', 'second-opinion'];
 const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const tryJson = (file) => { try { return readJson(file); } catch { return null; } };
 
@@ -31,9 +34,9 @@ export function loadConfig(dir, env = process.env) {
   const base = readJson(join(ROOT, 'kh.config.json'));
   const local = existsSync(join(dir, 'kh.config.json')) ? readJson(join(dir, 'kh.config.json')) : {};
   const level = parseLevel(env.KH_LEVEL ?? local.level ?? base.level ?? DEFAULT_LEVEL);
-  const cfg = { level, limits: { ...base.limits, ...local.limits }, stages: {} };
-  for (const s of STAGES) {
-    const key = s.toUpperCase();
+  const cfg = { level, profiles: { ...base.profiles, ...local.profiles }, limits: { ...base.limits, ...local.limits }, triage: { ...TRIAGE_DEFAULTS, ...base.triage, ...local.triage }, review: { ...base.review, ...local.review }, stages: {} };
+  for (const s of Object.keys(base.stages)) { // 엔진 단계와 프로파일 단계(예: 판정 전용 단계)의 설정
+    const key = s.toUpperCase().replace(/-/g, '_');
     // runner 가 바뀌면 기본 설정의 model·effort 는 그 runner 의 이름이 아니므로 상속하지 않는다(claude 의 'opus' 를 codex 에 넘기지 않는다).
     const override = { ...local.stages?.[s] };
     if (env[`KH_${key}_RUNNER`]) override.runner = env[`KH_${key}_RUNNER`];
@@ -51,76 +54,33 @@ export function loadConfig(dir, env = process.env) {
 }
 
 // ── 게이트 (결정적) ─────────────────────────────────────────────────────────
-const CHANGE = ['new', 'changed'];
-function checkRefs(where, refs, sourceIds, out) {
-  if (!Array.isArray(refs) || refs.length === 0) return out.push(`${where}: sourceRefs 가 비었음`);
-  for (const r of refs) {
-    if (!sourceIds.has(r?.sourceId)) out.push(`${where}: 등록되지 않은 sourceId — ${r?.sourceId}`);
-    if (!r?.locator) out.push(`${where}: locator 가 없음`);
-  }
-}
-
-export function scopeGate(dir, registry, lineage = null) {
-  const out = [];
-  const scope = tryJson(join(dir, 'stages', 'scope.json'));
-  if (!scope) return { violations: ['stages/scope.json 이 없거나 JSON 이 아님'] };
-  const ids = new Set(registry.sources.map((s) => s.id));
-  const used = new Set();
-  const collect = (refs) => (Array.isArray(refs) ? refs : []).forEach((r) => used.add(r?.sourceId));
-  if (!Array.isArray(scope.surfaces) || scope.surfaces.length === 0) out.push('surfaces 가 비었음 — 이번 작업 화면이 하나도 없다');
-  const seen = new Set();
-  (scope.surfaces ?? []).forEach((s, i) => {
-    const w = `surfaces[${i}]`;
-    if (!s.id || seen.has(s.id)) out.push(`${w}: id 가 없거나 중복`);
-    seen.add(s.id);
-    for (const f of ['title', 'entry']) if (!s[f]) out.push(`${w}: ${f} 가 없음`);
-    if (!CHANGE.includes(s.change)) out.push(`${w}: change 는 ${CHANGE.join('|')}`);
-    checkRefs(w, s.sourceRefs, ids, out); collect(s.sourceRefs);
-    // 후속 사례: 바뀐 원본에 근거가 닿지 않는 화면은 이번 범위가 아니다(버전 관리).
-    const unchanged = new Set((lineage?.sources ?? []).filter((x) => x.status === 'unchanged').map((x) => x.sourceId));
-    const refsOf = (s.sourceRefs ?? []).map((r) => r?.sourceId).filter((id) => ids.has(id));
-    if (lineage && refsOf.length > 0 && refsOf.every((id) => unchanged.has(id))) out.push(`${w}: 이전 사례와 같은 원본만 근거라 이번 범위가 아님 — excluded 로 옮긴다 (${s.id})`);
-  });
-  (scope.excluded ?? []).forEach((x, i) => {
-    const w = `excluded[${i}]`;
-    if (!x.title || !x.reason) out.push(`${w}: title·reason 이 필요함`);
-    checkRefs(w, x.sourceRefs, ids, out); collect(x.sourceRefs);
-  });
-  for (const s of registry.sources) {
-    if (['plan', 'design'].includes(s.role) && !used.has(s.id)) out.push(`입력이 범위 판단에 쓰이지 않음 — ${s.id} (surfaces 또는 excluded 의 sourceRefs 에 나타나야 함)`);
-  }
-  return { violations: out, value: scope };
-}
-
-const ENVELOPE = ['schemaVersion', 'kind', 'caseId', 'inputDigests', 'findings', 'level'];
-export function assemblePlan(registry, draft, findings = [], level = DEFAULT_LEVEL) {
+const ENVELOPE = ['schemaVersion', 'kind', 'caseId', 'inputDigests', 'findings', 'level', 'conditions'];
+// 조건 원본의 추출 결과(문장 목록 포함)
+export const readExtracts = (dir, registry) => Object.fromEntries(registry.sources.map((s) => [s.id, tryJson(join(dir, 'extract', `${s.id}.json`))]));
+export function assemblePlan(registry, draft, findings, level, profile, conditions = []) {
   const body = Object.fromEntries(Object.entries(draft).filter(([k]) => !ENVELOPE.includes(k)));
-  return { schemaVersion: 2, kind: 'WorkPlan', caseId: registry.caseId, inputDigests: registry.sources.map((s) => s.sha256), level, ...body, findings };
+  return { schemaVersion: profile.schemaVersion, kind: profile.kind, caseId: registry.caseId, inputDigests: registry.sources.map((s) => s.sha256), level, ...body, conditions, findings };
 }
 
-export function interpretGate(dir, registry, scope, level = DEFAULT_LEVEL) {
+// 해석 초안을 envelope 로 감싸고 프로파일 게이트에 넘긴다.
+export function interpretGate(dir, registry, scope, level = DEFAULT_LEVEL, profile = loadProfile(dir)) {
   const draft = tryJson(join(dir, 'stages', 'workplan.draft.json'));
   if (!draft) return { violations: ['stages/workplan.draft.json 이 없거나 JSON 이 아님'] };
-  const out = [];
-  const want = new Set(scope.surfaces.map((s) => s.id));
-  const got = new Set((draft.surfaces ?? []).map((s) => s.id));
-  for (const id of want) if (!got.has(id)) out.push(`범위의 화면이 계획서에 없음 — ${id}`);
-  for (const id of got) if (!want.has(id)) out.push(`범위에 없는 화면을 추가함 — ${id}`);
-  const plan = assemblePlan(registry, draft, [], level);
-  out.push(...validate(dir, plan));
-  return { violations: out, value: plan };
+  const g = profile.gates.interpret({ dir, registry, scope, draft, plan: assemblePlan(registry, draft, [], level, profile, scope.conditions ?? []) });
+  return { ...g, violations: [...g.violations, ...planConditionViolations(g.value, decidableSections(profile))] };
 }
 
 // 원본이 이미 답한 질문은 질문이 아니라 결정(decisions)으로 내린다 — 비평이 'demote' 로 판정하고 근거(decision)를 단 질문이 대상이다.
-// 그 질문에 기대던 추론 항목은 같은 근거를 단 원본 근거 항목이 되고, 연쇄 참조(영향·covers·지적·계보)도 함께 정리한다.
+// 그 질문에 기대던 추론 항목은 같은 근거를 단 원본 근거 항목이 되고, 연쇄 참조(영향·지적·계보, 프로파일 항목의 참조는 profile.prune)도 함께 정리한다.
 export function applyQuestionVerdicts(plan, demoted, dropped) {
   if (demoted.size === 0 && dropped.size === 0) return plan;
+  const profile = profileForPlan(plan);
   const next = JSON.parse(JSON.stringify(plan));
   const gone = new Set([...demoted.keys(), ...dropped]);
   const dedupe = (refs) => [...new Map(refs.map((r) => [`${r.sourceId}|${r.locator}`, r])).values()];
   next.questions = (next.questions ?? []).filter((q) => !gone.has(q.id));
   next.decisions = [...(next.decisions ?? []), ...[...demoted].map(([qid, d]) => ({ id: `D-${qid}`, ...d }))];
-  for (const key of ['requirements', 'states']) {
+  for (const key of profile.inferable) {
     for (const item of next[key] ?? []) {
       if (item.basis === 'inferred' && demoted.has(item.question)) {
         item.sourceRefs = dedupe([...(item.sourceRefs ?? []), ...demoted.get(item.question).sourceRefs]);
@@ -131,7 +91,8 @@ export function applyQuestionVerdicts(plan, demoted, dropped) {
     }
   }
   for (const q of next.questions) q.impact = (q.impact ?? []).filter((id) => !gone.has(id));
-  for (const task of next.tasks ?? []) task.covers = (task.covers ?? []).filter((id) => !gone.has(id));
+  profile.prune(next, gone);
+  carryConditions(next, plan, demoted, dropped);
   for (const x of next.lineage?.resolved ?? []) {
     if (x.status === 'still-open' && demoted.has(x.question)) {
       x.status = 'resolved'; x.evidence = demoted.get(x.question).sourceRefs; x.note = `${x.note} (비평 단계에서 원본이 이미 답한 것으로 확인 — D-${x.question})`; delete x.question;
@@ -142,26 +103,53 @@ export function applyQuestionVerdicts(plan, demoted, dropped) {
   return next;
 }
 
-export function criticGate(dir, registry, plan) {
+// 담당자에게 넘기는 지적(ask-*)은 코드·계약으로 정할 수 없는 미결정만이다. 무엇이 미결정인지, 왜 외부가 정해야 하는지, 답에 따라 달라지는
+// 계획서 항목을 적게 한다. 백엔드 영향 주장은 입력·저장·소비·콜백 경계를 실제로 따라간 path:line 이 있어야 한다 — 필드 이름 검색이나 UI 차이만으로는 영향 주체를 정하지 않는다.
+export function askViolations(f, w, planIds) {
+  if (!String(f.stance ?? '').startsWith('ask-')) return [];
+  const a = f.ask;
+  if (!a || typeof a !== 'object') return [`${w}: ${f.stance} 는 ask{undecided, whyExternal, affects, trace?} 가 필요함 — 코드·계약으로 정할 수 있는 구현 책임은 follow-existing·re-review 로 남긴다`];
+  const out = [];
+  if (!String(a.undecided ?? '').trim()) out.push(`${w}: ask.undecided(실제로 미결정인 것)가 없음`);
+  if (!String(a.whyExternal ?? '').trim()) out.push(`${w}: ask.whyExternal(코드·계약·원본으로 정할 수 없는 이유)이 없음`);
+  if (!Array.isArray(a.affects) || !a.affects.length) out.push(`${w}: ask.affects(답에 따라 달라지는 계획서 항목 id)가 없음`);
+  else for (const id of a.affects) if (!planIds.has(id)) out.push(`${w}: ask.affects 가 계획서에 없는 id 를 가리킴 — ${id}`);
+  const trace = Array.isArray(a.trace) ? a.trace : [];
+  if (trace.some((t) => !/\S+:\d+/.test(String(t)))) out.push(`${w}: ask.trace 의 각 항목은 path:line 이어야 함`);
+  if (f.stance === 'ask-backend' && !trace.length) out.push(`${w}: ask-backend 는 ask.trace(입력·저장·소비·콜백 경계를 따라간 path:line)가 필요함`);
+  return out;
+}
+
+// inc(증분 실행)이면 비평 범위(inc.scope) 안의 질문·분류 단위만 판정·대조하고, 범위 밖 이전 지적은 이월한다.
+export function criticGate(dir, registry, plan, inc = null) {
+  const profile = profileForPlan(plan);
   const crit = tryJson(join(dir, 'stages', 'critic.json'));
   if (!crit || !Array.isArray(crit.findings)) return { violations: ['stages/critic.json 이 없거나 findings 배열이 없음'] };
   const out = [];
-  crit.findings.forEach((f, i) => { if (!f.evidence) out.push(`findings[${i}]: evidence(원본·코드 위치 근거)가 없음`); });
+  const planIds = itemIds(plan);
+  crit.findings.forEach((f, i) => {
+    if (!f.evidence) out.push(`findings[${i}]: evidence(원본·코드 위치 근거)가 없음`);
+    out.push(...askViolations(f, `findings[${i}]`, planIds));
+    if (inc && !inc.scope.ids.has(f.target)) out.push(`findings[${i}]: 증분 비평은 영향·신규 항목만 대상으로 한다 — ${f.target} (범위: ${[...inc.scope.ids].join(', ')})`);
+  });
 
   // 질문마다 판정이 있어야 한다 — keep(기준에 맞음) · demote(원본이 이미 답함 → decision) · drop(중복·내용 없음).
   const verdicts = Array.isArray(crit.questionVerdicts) ? crit.questionVerdicts : [];
-  const qids = (plan.questions ?? []).map((q) => q.id);
+  const qids = (plan.questions ?? []).map((q) => q.id).filter((id) => !inc || inc.scope.ids.has(id));
   const lineageConflicts = new Set((plan.lineage?.inherited ?? []).filter((x) => x.status === 'conflict').map((x) => x.question));
-  const inferredTargets = new Set([...(plan.requirements ?? []), ...(plan.states ?? [])].filter((x) => x.basis === 'inferred').map((x) => x.question));
+  const guarded = profile.protectedQuestions(plan);
+  const inferredTargets = new Set(profile.inferable.flatMap((k) => plan[k] ?? []).filter((x) => x.basis === 'inferred').map((x) => x.question));
   const demoted = new Map();
   const dropped = new Set();
   for (const id of qids) if (verdicts.filter((v) => v.id === id).length !== 1) out.push(`questionVerdicts: 질문 ${id} 의 판정이 정확히 하나여야 함`);
   verdicts.forEach((v, i) => {
     const w = `questionVerdicts[${i}]`;
+    if (inc && (plan.questions ?? []).some((q) => q.id === v.id) && !qids.includes(v.id)) return out.push(`${w}: 증분 비평은 영향·신규 질문만 판정한다 — ${v.id}`);
     if (!qids.includes(v.id)) return out.push(`${w}: 계획서에 없는 질문 — ${v.id}`);
     if (!['keep', 'demote', 'drop'].includes(v.verdict)) return out.push(`${w}: verdict 는 keep|demote|drop`);
     if (v.verdict === 'keep') return undefined;
     if (lineageConflicts.has(v.id)) return out.push(`${w}: 이전 결정과의 충돌 질문은 내리거나 제거할 수 없음 — ${v.id}`);
+    if (guarded.has(v.id)) return out.push(`${w}: ${guarded.get(v.id)} — ${v.id}`);
     if (v.verdict === 'drop') {
       if (!v.reason) out.push(`${w}: drop 은 reason 이 필요함`);
       if (inferredTargets.has(v.id)) out.push(`${w}: 추론 항목이 가리키는 notice 질문은 제거할 수 없음 — demote 하거나 keep 한다 (${v.id})`);
@@ -177,22 +165,18 @@ export function criticGate(dir, registry, plan) {
 
   const applied = applyQuestionVerdicts(plan, demoted, dropped);
   const gone = new Set([...demoted.keys(), ...dropped]);
-  if ((plan.level ?? DEFAULT_LEVEL) >= 8) {
-    // 체계 검증: 화면마다 어떤 원본끼리 대조했는지 남아야 한다 — 대조 없이 통과시키지 않는다.
-    const cov = Array.isArray(crit.coverage) ? crit.coverage : [];
-    const need = registry.sources.filter((x) => ['plan', 'design', 'contract'].includes(x.role)).map((x) => x.id);
-    for (const sf of plan.surfaces ?? []) {
-      const c = cov.find((x) => x.surface === sf.id);
-      if (!c) { out.push(`coverage: 화면 ${sf.id} 의 대조 기록이 없음`); continue; }
-      const got = new Set(Array.isArray(c.sourcesCompared) ? c.sourcesCompared : []);
-      for (const id of need) if (!got.has(id)) out.push(`coverage: 화면 ${sf.id} 에서 ${id} 와 대조하지 않음`);
-      if (!c.result) out.push(`coverage: 화면 ${sf.id} 의 result 가 없음`);
-    }
-    if (out.length) return { violations: out };
+  out.push(...profile.gates.critic({ plan, crit, registry, inc }));
+  if (out.length) return { violations: out };
+  let findings = crit.findings.filter((f) => !gone.has(f.target));
+  let report = null;
+  const taken = new Set(indexItems(applied).keys()); // 지적 id 는 비평이 아니라 스크립트가 계획서의 기존 id 와 겹치지 않게 매긴다
+  if (!inc) findings = numberFindings(findings, taken);
+  else {
+    ({ findings, report } = mergeFindings(inc.prev.findings ?? [], findings, inc.scope, new Set(itemIds(applied).keys()), inc.previousRunId, taken));
   }
-  const merged = { ...applied, findings: crit.findings.filter((f) => !gone.has(f.target)), ...((plan.level ?? DEFAULT_LEVEL) >= 8 ? { coverage: crit.coverage } : {}) };
-  out.push(...validate(dir, merged)); // 내려온 decision 의 근거·남긴 질문의 기준(두 원본 위치·증거·찾아본 범위)은 여기서 결정적으로 검사된다
-  return { violations: out, value: merged, removed: [...gone] };
+  const merged = { ...applied, findings, ...profile.criticFields({ plan, crit, inc }) };
+  out.push(...profile.validate(dir, merged), ...planConditionViolations(merged, decidableSections(profile))); // 내려온 decision 의 근거·남긴 질문의 기준(두 원본 위치·증거·찾아본 범위)은 여기서 결정적으로 검사된다
+  return { violations: out, value: merged, removed: [...gone], findingsReport: report };
 }
 
 // 에이전트가 원본을 건드렸는지 — 파일 원본의 해시가 등록 시점과 같아야 한다.
@@ -201,8 +185,12 @@ export function sourcesIntact(registry) {
 }
 
 // ── 프롬프트 ────────────────────────────────────────────────────────────────
-const feedbackBlock = (title, items) => (items.length ? `\n\n[${title}]\n${items.map((e) => `- ${e}`).join('\n')}` : '');
-const role = (name) => `${readFileSync(join(ROOT, 'roles', `${name}.md`), 'utf8')}\n\n${readFileSync(join(ROOT, 'docs', 'writing.md'), 'utf8')}`;
+export const feedbackBlock = (title, items) => (items.length ? `\n\n[${title}]\n${items.map((e) => `- ${e}`).join('\n')}` : '');
+function roleText(name, profile) {
+  if (ENGINE_ROLES.includes(name)) return readFileSync(join(ROOT, 'roles', `${name}.md`), 'utf8');
+  const guidance = readFileSync(join(ROOT, 'docs', 'writing.md'), 'utf8');
+  return `${profile.role(name)}\n\n${guidance}`;
+}
 
 function lineageBlock(stage, lin) {
   const head = `\n\n[후속 사례] 이전 사례 ${lin.previous.caseId} 의 후속 작업이다. 자세한 대조 결과는 lineage.json, 이전 기록은 이전 사례 폴더(${lin.previous.case})에 있다.\n- 현재 상태의 정본은 sources.json 이 고정한 실제 코드다. 결정 근거의 정본은 이전 사례의 기록(결정·열린 확인 요청·추론 항목)이다.`;
@@ -215,16 +203,27 @@ function lineageBlock(stage, lin) {
 }
 
 export function buildPrompt(stage, ctx) {
-  const head = `사례 폴더(작업 디렉터리)에서 작업한다. 읽을 파일: sources.json, extract/*.json, references.json. 역할 파일의 입출력 계약을 따른다.${ctx.catalog ? catalogText(ctx.catalog) : ''}`;
+  if (stage === 'second-opinion') return opinionPrompt(ctx.opinion);
+  if (stage === 'triage') {
+    const d = ctx.delta;
+    const rows = (label, xs) => (xs.length ? `\n- ${label}: ${xs.map((x) => `${x.id}(${x.role})`).join(', ')}` : '');
+    return `사례 폴더(작업 디렉터리)에서 작업한다. Bash 에서 'cd' 로 작업 디렉터리를 바꾸지 않는다. 읽을 파일: delta.json, sources.json, extract/*.json, references.json, history/${d.previous}/workplan.json·scope.json·critic.json. 역할 파일의 입출력 계약을 따른다.\n\n[입력 변화 — 이전 실행 ${d.previous} 대비]${rows('추가', d.added)}${rows('변경', d.changed)}${rows('삭제', d.removed)}\n- 변경 없음 ${d.unchanged}건 · 영향 후보 항목: ${d.candidateIds.join(', ') || '(없음)'}${ctx.decisionsChanged ? '\n- 결정(decisions.json)도 이전 실행 뒤에 바뀌었다.' : ''}\n결과: stages/triage.json${feedbackBlock('이전 시도의 위반 — 모두 해소한다', ctx.feedback)}`;
+  }
+  const own = ctx.profile?.prompt.stages?.[stage];
+  if (own) return own(ctx, feedbackBlock);
+  const head = `사례 폴더(작업 디렉터리)에서 작업한다. Bash 에서 'cd' 로 작업 디렉터리를 바꾸지 않는다(다른 폴더는 절대경로·git -C 로 읽는다) — 바뀌면 결과 파일 쓰기가 거부된다. 읽을 파일: sources.json, extract/*.json, references.json. 역할 파일의 입출력 계약을 따른다.${ctx.catalog ? catalogText(ctx.catalog) : ''}`;
   const lin = ctx.lineage ? lineageBlock(stage, ctx.lineage) : '';
-  const tail = lin + levelBlock(stage, ctx.level ?? DEFAULT_LEVEL) + feedbackBlock('이전 시도의 위반 — 모두 해소한다', ctx.feedback) + feedbackBlock('지난 전체 시도에서 배운 것 — 같은 실수를 반복하지 않는다', ctx.lessons);
+  const tail = lin + (ctx.registry ? conditionBrief(stage, ctx.registry, ctx.profile, ctx.extracts) : '') + upstreamBrief(stage, ctx.upstream) + ctx.profile.prompt.extras(stage, ctx) + ctx.profile.levelBlock(stage, ctx.level ?? DEFAULT_LEVEL) + feedbackBlock('이전 시도의 위반 — 모두 해소한다', ctx.feedback) + feedbackBlock('지난 전체 시도에서 배운 것 — 같은 실수를 반복하지 않는다', ctx.lessons);
   if (stage === 'scope') return `${head}\n결과: stages/scope.json${tail}`;
   if (stage === 'interpret') {
     const decisions = ctx.decisions.length ? `\n\n[사용자 결정 — 확정값]\n${ctx.decisions.map((d) => `- ${d.id} (${d.stance}): ${d.note}`).join('\n')}` : '';
-    const base = ctx.basePlan ? '\n\n기존 계획서가 workplan.json 에 있다. 이를 바탕으로, 위 결정이 가리키는 항목과 그에 영향받는 항목만 고치고 나머지는 그대로 둔다.' : '';
-    return `${head}\n범위: stages/scope.json. 계획서 형식: ${join(ROOT, 'docs', 'workplan-format.md')} (v2 절 포함).\n결과: stages/workplan.draft.json${base}${decisions}${tail}`;
+    const inc = ctx.incremental;
+    const base = inc ? `\n\n[증분 해석] 기존 계획서가 workplan.json 에 있다. 입력이 일부 바뀌었고(delta.json) 영향 항목은 ${inc.impactIds.join(', ')} 이다. 이 항목과 그에 맞춰 새로 필요한 항목(새 id)만 고치거나 더하고, 나머지 항목은 workplan.json 의 내용을 한 글자도 바꾸지 않고 그대로 옮긴다 — 문구·id·순서를 다듬지 않는다. 영향 항목을 고치면서 다른 항목이 어긋나게 되면 그 항목도 impact 에 속하는 것이므로 계획서를 멈추고 blocked 로 알린다.`
+      : ctx.basePlan ? '\n\n기존 계획서가 workplan.json 에 있다. 이를 바탕으로, 위 결정이 가리키는 항목과 그에 영향받는 항목만 고치고 나머지는 그대로 둔다.' : '';
+    return `${head}\n${ctx.profile.prompt.interpretInputs}\n결과: stages/workplan.draft.json${base}${decisions}${tail}`;
   }
-  return `${head}\n검토 대상: stages/workplan.checked.json (해석 게이트를 통과한 계획서). 사용자 결정: decisions.json (없으면 결정 없음). 이전 사례 기록이 있으면 lineage.json.\n결과: stages/critic.json — findings 와 questionVerdicts(모든 질문)${tail}`;
+  const incCritic = ctx.incremental ? `\n\n[증분 비평] 영향·신규 항목만 새로 비평한다: ${[...ctx.incremental.scope.ids].join(', ')}. findings 의 target 과 questionVerdicts 는 이 범위 안의 항목만 쓴다(범위 밖 질문은 판정하지 않는다). 범위 밖 항목에 대한 이전 지적은 스크립트가 이월하므로 다시 쓰지 않는다 — 이월되는 이전 지적과 겹치는 새 지적도 쓰지 않는다. 이전 지적: history/${ctx.incremental.previousRunId}/workplan.json 의 findings.${ctx.profile.prompt.incrementalCritic(ctx.incremental.scope)}` : '';
+  return `${head}\n검토 대상: stages/workplan.checked.json (해석 게이트를 통과한 계획서). 사용자 결정: decisions.json (없으면 결정 없음). 이전 사례 기록이 있으면 lineage.json.\n결과: stages/critic.json — findings 와 questionVerdicts(모든 질문)${incCritic}${tail}`;
 }
 
 // ── 단계 실행 ───────────────────────────────────────────────────────────────
@@ -246,13 +245,15 @@ function sessionFor(cfg, chain) {
   return { mode: 'new', id: cfg.runner === 'claude' ? randomUUID() : undefined };
 }
 
+const WRITE_DENIED = /쓰기\s*(권한|가\s*거부)|Write\s*도구|write\s*permission|permission.*denied|denied.*write/i;
+
 export function runStage({ name, dir, registry, cfg, limits, deps, ctx, gate, outFile, stat, chain }) {
   let feedback = [];
   for (let n = 1; n <= limits.stageAttempts; n += 1) {
     if (outFile) rmSync(join(dir, 'stages', outFile), { force: true });
     deps.log(name, `시도 ${n}/${limits.stageAttempts}${feedback.length ? ` (위반 ${feedback.length}건 반영)` : ''} · ${cfg.runner}/${cfg.model ?? '기본'}${cfg.effort ? `/${cfg.effort}` : ''}`);
     const session = sessionFor(cfg, chain);
-    const res = deps.runAgent({ runner: cfg.runner, model: cfg.model, effort: cfg.effort, role: role(name), prompt: buildPrompt(name, { ...ctx, feedback }), cwd: dir, addDirs: addDirs(dir, registry), gitRepos: gitRepos(registry), timeoutSec: limits.timeoutSec, session, logName: `${name}-${n}`,
+    const res = deps.runAgent({ runner: cfg.runner, model: cfg.model, effort: cfg.effort, role: roleText(name, ctx.profile), prompt: buildPrompt(name, { ...ctx, feedback }), cwd: dir, addDirs: addDirs(dir, registry), gitRepos: gitRepos(registry), timeoutSec: limits.timeoutSec, session, logName: `${name}-${n}`,
       onTick: deps.tick ? (t) => deps.tick({ stage: name, attempt: n, max: limits.stageAttempts, cfg, ...t }) : undefined });
     deps.tickEnd?.();
     if (session) {
@@ -264,12 +265,18 @@ export function runStage({ name, dir, registry, cfg, limits, deps, ctx, gate, ou
     if (!res.ok) { feedback = [`에이전트 실행 실패: ${res.error}`]; deps.log(name, feedback[0]); continue; }
     const missing = Array.isArray(res.status?.missingInputs) ? res.status.missingInputs.filter(Boolean) : [];
     // 필요한 자료가 입력에 없다는 알림은 재시도로 풀리지 않는다 — 입력 보강을 요청하고 멈춘다.
+    // 쓰기 권한 거부는 입력 부족이 아니라 실행 환경 문제다 — 재시도로 풀리므로 입력 보강으로 분류하지 않는다.
+    const denied = missing.filter((m) => WRITE_DENIED.test(m));
+    if (res.status?.status === 'blocked' && denied.length) {
+      feedback = [`쓰기 거부: 결과 파일은 절대경로 ${join(dir, 'stages', outFile ?? '')} 에 Write 도구로 쓴다. Bash 로 cd 하지 않는다(작업 디렉터리가 바뀌면 쓰기가 거부된다).`];
+      deps.log(name, `쓰기 거부 — 재시도: ${denied.join(' / ')}`); continue;
+    }
     if (res.status?.status === 'blocked' && missing.length) { deps.log(name, `입력 보강 필요: ${missing.join(' / ')}`); return { ok: false, attempts: n, needsInput: missing, violations: [] }; }
     if (res.status?.status === 'blocked') { feedback = [`에이전트가 멈춤: ${res.status.message}`]; deps.log(name, feedback[0]); continue; }
     const intact = sourcesIntact(registry);
     if (intact.length) { feedback = intact; deps.log(name, `원본 수정 감지: ${intact.join(', ')}`); continue; }
     const g = gate();
-    if (g.violations.length === 0) { deps.log(name, `통과 (${n}회째)`); return { ok: true, attempts: n, value: g.value, removed: g.removed ?? [] }; }
+    if (g.violations.length === 0) { deps.log(name, `통과 (${n}회째)`); return { ok: true, attempts: n, value: g.value, removed: g.removed ?? [], findingsReport: g.findingsReport }; }
     feedback = g.violations;
     deps.log(name, `게이트 위반 ${g.violations.length}건`);
   }
@@ -277,8 +284,8 @@ export function runStage({ name, dir, registry, cfg, limits, deps, ctx, gate, ou
 }
 
 // ── 상태 ────────────────────────────────────────────────────────────────────
-const writeStatus = (dir, body) => writeFileSync(join(dir, 'run-status.json'), `${JSON.stringify({ schemaVersion: 2, ...body }, null, 2)}\n`);
-const newStat = () => ({ calls: 0, tokens: 0, seconds: 0, costUsd: 0 });
+export const writeRunStatus = (dir, body, profile) => writeFileSync(join(dir, 'run-status.json'), `${JSON.stringify({ schemaVersion: 3, ...body, ...profile.statusExtras(dir), ...(tryJson(join(dir, 'triage.json')) ? { triage: (({ delta, ...t }) => t)(tryJson(join(dir, 'triage.json'))) } : {}) }, null, 2)}\n`);
+export const newStat = () => ({ calls: 0, tokens: 0, seconds: 0, costUsd: 0 });
 
 function snapshotFailed(dir, loop, violations) {
   const to = join(dir, 'failed', `loop-${loop}`);
@@ -288,22 +295,73 @@ function snapshotFailed(dir, loop, violations) {
   writeFileSync(join(to, 'violations.json'), `${JSON.stringify(violations, null, 2)}\n`);
 }
 
-const discard = (dir) => { for (const f of DERIVED) rmSync(join(dir, f), { recursive: true, force: true }); };
+const discard = (dir, profile) => { for (const f of [...DERIVED, ...profile.derived]) rmSync(join(dir, f), { recursive: true, force: true }); };
 
-function upToDate(dir, registry, decisionsDigest, level) {
+function upToDate(dir, registry, decisionsDigest, level, profile) {
   const status = tryJson(join(dir, 'run-status.json'));
   const plan = tryJson(join(dir, 'workplan.json'));
   if (!status || !plan || status.result !== 'passed' || status.decisionsDigest !== decisionsDigest || (status.level ?? DEFAULT_LEVEL) !== level) return false;
   if (plan.schemaVersion < 2 || !Array.isArray(plan.findings)) return false;
-  return [...plan.inputDigests].sort().join() === registry.sources.map((s) => s.sha256).sort().join() && validate(dir).length === 0;
+  if (!profile.upToDate(dir, registry, plan)) return false;
+  if (!Array.isArray(plan.conditions) || planConditionViolations(plan, decidableSections(profile)).length) return false; // 조건 커버리지 계약 이전의 계획서
+  return [...plan.inputDigests].sort().join() === registry.sources.map((s) => s.sha256).sort().join() && profile.validate(dir).length === 0;
 }
 
-const itemIds = (plan) => new Map(['surfaces', 'requirements', 'states', 'components', 'apiBindings', 'gaps', 'questions', 'tasks'].flatMap((k) => (plan?.[k] ?? []).map((i) => [i.id, sha256(canonical(i))])));
 export const changedIds = (before, after) => { const a = itemIds(before); const b = itemIds(after); return [...b.keys()].filter((id) => a.get(id) !== b.get(id)).concat([...a.keys()].filter((id) => !b.has(id))).sort(); };
+
+// ── triage (증분 판정) ──────────────────────────────────────────────────────
+function updateTriage(dir, patch) {
+  const t = tryJson(join(dir, 'triage.json'));
+  if (t) writeFileSync(join(dir, 'triage.json'), `${JSON.stringify({ ...t, ...patch }, null, 2)}\n`);
+}
+
+// 가드레일이 먼저 걸리면 에이전트를 부르지 않고 rewrite 다. 판정 단계가 통과하지 못해도 rewrite 로 돌아간다 — 전면 재작성은 항상 안전한 경로다.
+function triageStep({ dir, registry, cfg, limits, deps, snap, decisionsChanged, profile }) {
+  const delta = buildDelta(registry, snap);
+  writeFileSync(join(dir, 'delta.json'), `${JSON.stringify(delta, null, 2)}\n`);
+  const applied = guardrails(delta, cfg.triage);
+  const stat = newStat();
+  const report = { schemaVersion: 1, kind: 'Triage', previous: snap.runId, action: 'rewrite', reason: null, impactIds: [], verdict: null, guardrails: applied, delta };
+  if (applied.length) {
+    report.reason = `가드레일: ${applied.map((g) => g.rule).join(', ')}`;
+    deps.log('S0', `증분 불가 — ${applied.map((g) => g.detail).join(' / ')} → 전면 재작성`);
+  } else {
+    mkdirSync(join(dir, 'stages'), { recursive: true });
+    const r = runStage({ name: 'triage', dir, registry, cfg: cfg.stages.triage, limits, deps, ctx: { delta, decisionsChanged, profile }, outFile: 'triage.json', stat, chain: { ids: {}, started: {} },
+      gate: () => { const out = tryJson(join(dir, 'stages', 'triage.json')); const v = triageViolations(out, delta, snap.plan, { decisionsChanged }); return { violations: v, value: out }; } });
+    if (r.ok) { report.verdict = r.value; report.action = r.value.action; report.reason = r.value.reason; report.impactIds = r.value.action === 'incremental' ? r.value.impactIds : []; }
+    else { report.reason = '판정 단계가 통과하지 못해 전면 재작성으로 돌아간다'; report.fallback = r.needsInput ?? r.violations; }
+    deps.log('S0', `triage: ${report.action} — ${report.reason}`);
+  }
+  writeFileSync(join(dir, 'triage.json'), `${JSON.stringify(report, null, 2)}\n`);
+  return { action: report.action, impactIds: report.impactIds, stat };
+}
+
+// ── 독립 재검토 ────────────────────────────────────────────────────────────
+// 권장안을 그대로 채택한 결정마다 새 세션이 원본 위치와 선택지만 보고 반례를 찾는다. 결과는 결정 내용 digest 로 캐시한다.
+function secondOpinions({ dir, registry, cfg, limits, deps, profile, decisions, plan }) {
+  let opinions = readOpinions(dir);
+  const items = plan ? indexItems(plan) : new Map();
+  const todo = pendingOpinions(decisions, opinions).filter((d) => items.has(d.id));
+  if (!todo.length) return opinions;
+  mkdirSync(join(dir, 'stages'), { recursive: true });
+  for (const d of todo) {
+    const r = runStage({ name: 'second-opinion', dir, registry, cfg: { ...cfg.stages['second-opinion'], session: 'fresh' }, limits, deps, ctx: { profile, opinion: { decision: d, item: items.get(d.id) } }, outFile: 'second-opinion.json', stat: newStat(), chain: { ids: {}, started: {} },
+      gate: () => { const out = tryJson(join(dir, 'stages', 'second-opinion.json')); return { violations: opinionViolations(out), value: out }; } });
+    if (!r.ok) { deps.log('REVIEW', `${d.id} 재검토를 끝내지 못했다 — 다음 실행에서 다시 한다`); continue; }
+    const { verdict, counterexamples, none } = r.value;
+    opinions = [...opinions.filter((o) => o.id !== d.id), { id: d.id, key: opinionKey(d), verdict, counterexamples, ...(none ? { none } : {}) }];
+    deps.log('REVIEW', `${d.id} 권장안 채택 재검토: ${verdict}${verdict === 'disagree' ? ' — 반영하지 않고 반례와 함께 되돌린다' : ''}`);
+  }
+  writeOpinions(dir, registry.caseId, opinions);
+  return opinions;
+}
 
 // ── 파이프라인 ──────────────────────────────────────────────────────────────
 export function runPipeline(rawDir, opts = {}, injected = {}) {
   const dir = resolve(rawDir);
+  const profile = loadProfile(dir);
+  const writeStatus = (d, body) => writeRunStatus(d, body, profile);
   const live = createLive();
   const deps = { runAgent: injected.runAgent ?? realRunAgent, log: injected.log ?? ((s, m) => live.print(logLine(live.color, s, m))) };
   const cfg = loadConfig(dir, opts.env ?? process.env);
@@ -314,23 +372,37 @@ export function runPipeline(rawDir, opts = {}, injected = {}) {
   deps.log('S1', `원본 ${registry.sources.length}건 · digest ${registry.digest.slice(0, 12)}`);
   const extracted = extract(dir);
   deps.log('S2', `앵커 ${extracted.reduce((n, x) => n + x.anchors, 0)}개`);
+  const prepared = profile.prepare(dir, { env: opts.env, log: deps.log });
+  if (!prepared.ok) {
+    writeStatus(dir, { stage: prepared.stage, result: 'failed', violations: [prepared.violation] });
+    return { ok: false, violations: [prepared.violation] };
+  }
   rmSync(join(dir, 'lineage.json'), { force: true });
-  const catalog = buildCatalog(dir);
+  for (const f of ['triage.json', 'delta.json']) rmSync(join(dir, f), { force: true }); // 이번 실행의 판정만 남긴다
+  const catalog = buildCatalog(dir, profile);
+  const extracts = readExtracts(dir, registry);
+  const upstream = readUpstream(dir, registry);
+  if (upstream) deps.log('S2u', `앞 단계 ${upstream.caseId}(${upstream.kind}) · 조건 ${upstream.conditions.length} · 결정 ${upstream.decisions.length} · 미결 ${upstream.open.length}`);
   deps.log('S2c', `참조 카탈로그: ${catalog.sources.length}건${catalog.missingRoles.length ? ` · 없는 역할 ${catalog.missingRoles.join(', ')}` : ''}`);
   const lineage = registry.lineage ? buildLineage(dir) : null;
   if (lineage) deps.log('S2b', `계보: 이전 ${lineage.previous.caseId} · 결정 ${lineage.decisions.length} · 열린 확인 요청 ${lineage.openQuestions.length} · 원본 ${lineage.sources.map((s) => `${s.sourceId}:${s.status}`).join(' ')}`);
 
   // 주제 세션: 이전 실행에서 이어받는다(결정만 바뀐 재실행은 같은 대화를 잇는다). --force·처음부터 다시 시작이면 새 세션이다.
-  const savedSessions = opts.force ? {} : (tryJson(join(dir, 'session.json')) ?? {});
+  const force = opts.force || opts.rewrite; // --rewrite: 증분 판정 없이 항상 전면 재작성 경로
+  const savedSessions = force ? {} : (tryJson(join(dir, 'session.json')) ?? {});
   const chain = { ids: { ...savedSessions }, started: Object.fromEntries(Object.keys(savedSessions).map((k) => [k, true])) };
-  const decisions = readDecisions(dir);
-  const decisionsDigest = sha256(canonical(decisions));
-  const prev = tryJson(join(dir, 'run-status.json'));
   const prevPlan = tryJson(join(dir, 'workplan.json'));
+  const recorded = readDecisions(dir);
+  const opinions = cfg.review.secondOpinion ? secondOpinions({ dir, registry, cfg, limits, deps, profile, decisions: recorded, plan: prevPlan }) : readOpinions(dir);
+  const decisions = effectiveDecisions(recorded, opinions); // 독립 재검토가 반대한 권장안 채택은 반영하지 않는다
+  const decisionsDigest = opinions.length ? sha256(canonical({ decisions: recorded, opinions })) : sha256(canonical(recorded));
+  const prev = tryJson(join(dir, 'run-status.json'));
 
-  if (!opts.force && upToDate(dir, registry, decisionsDigest, level)) {
+  if (!force && upToDate(dir, registry, decisionsDigest, level, profile)) {
     deps.log('S3·S4·S6', '원본·결정·검토 수준이 그대로이고 현재 작업계획이 검증을 통과한다 — 다시 해석하지 않는다');
-    render(dir); renderReview(dir);
+    profile.render(dir);
+    snapshotRun(dir, { registry, plan: prevPlan, level, decisionsDigest, keep: cfg.triage.keepRuns }); // 이전 버전이 만든 사례도 다음 재실행부터 증분 대상이 된다
+    writeStatus(dir, { ...prev });
     return { ok: true, skipped: true };
   }
 
@@ -339,25 +411,48 @@ export function runPipeline(rawDir, opts = {}, injected = {}) {
   const levelChanged = prev && (prev.level ?? DEFAULT_LEVEL) !== level;
   if (levelChanged) deps.log('LEVEL', `검토 수준이 ${prev.level ?? DEFAULT_LEVEL} → ${level} 로 바뀌어 계획서를 처음부터 다시 해석한다(범위는 이어받는다)`);
   deps.log('LEVEL', `검토 수준 ${level}/10`);
-  const reuseScope = !opts.force && sameSources && existsSync(join(dir, 'scope.json')) && prevPlan?.schemaVersion >= 2;
-  const baseScope = reuseScope ? readJson(join(dir, 'scope.json')) : null;
+  // 입력이 바뀌었으면 이전 실행 스냅샷과 비교해 증분 가능 여부를 판정한다(triage). 후속 사례(계보)·검토 수준 변경은 범위가 달라지므로 대상이 아니다.
+  const snap = latestSnapshot(dir);
+  let incremental = null;
+  let triageStat = null;
+  if (!force && !sameSources && !levelChanged && !registry.lineage && prev?.result === 'passed' && prevPlan?.schemaVersion >= 4 && existsSync(join(dir, 'scope.json'))
+    && Array.isArray(prevPlan.conditions) && snap && snap.meta.workplanDigest === sha256(canonical(prevPlan)) && snap.meta.level === level) {
+    const t = triageStep({ dir, registry, cfg, limits, deps, snap, decisionsChanged: prev.decisionsDigest !== decisionsDigest, profile });
+    triageStat = t.stat;
+    if (t.action === 'skip') {
+      const plan = { ...prevPlan, inputDigests: registry.sources.map((x) => x.sha256) };
+      writeFileSync(join(dir, 'workplan.json'), `${JSON.stringify(plan, null, 2)}\n`);
+      profile.render(dir);
+      snapshotRun(dir, { registry, plan, level, decisionsDigest, keep: cfg.triage.keepRuns });
+      writeStatus(dir, { ...prev, stage: 'done', result: 'passed', sourcesDigest: registry.digest, decisionsDigest, workplanDigest: sha256(canonical(plan)), changedIds: [], stages: { ...prev.stages, triage: { ...triageStat, result: 'skipped' } } });
+      deps.log('S0', '입력이 바뀌었지만 작업계획에는 영향이 없다고 판정 — 이전 계획서를 그대로 쓴다');
+      return { ok: true, skipped: true, triage: 'skip' };
+    }
+    if (t.action === 'incremental') incremental = { impactIds: t.impactIds, previousRunId: snap.runId, prev: { findings: prevPlan.findings ?? [], plan: prevPlan } };
+  }
+  const savedScope = !force && (sameSources || incremental) && existsSync(join(dir, 'scope.json')) && prevPlan?.schemaVersion >= 2 ? readJson(join(dir, 'scope.json')) : null;
+  const reuseScope = Array.isArray(savedScope?.conditions); // 조건 커버리지 계약 이전의 범위는 다시 잡는다
+  const baseScope = reuseScope ? savedScope : null;
 
   const stats = Object.fromEntries(STAGES.map((s) => [s, { ...newStat(), result: 'pending' }]));
+  if (triageStat) stats.triage = { ...triageStat, result: incremental ? 'incremental' : 'rewrite' };
   if (!injected.runAgent && !injected.log) {
     // 실제 실행(테스트가 아님)일 때만 터미널에 진행 상황을 그린다.
     const startedAt = Date.now();
     const ticker = createTicker({ live, root: dir, overview: () => ({ level, startedAt, stages: STAGES.map((s) => [s, stats[s].result]), totals: usage() }) });
     deps.tick = ticker.tick; deps.tickEnd = ticker.end;
   }
-  const usage = () => STAGES.reduce((m, s) => ({ calls: m.calls + stats[s].calls, tokens: m.tokens + stats[s].tokens, seconds: m.seconds + stats[s].seconds, costUsd: Math.round((m.costUsd + stats[s].costUsd) * 1e4) / 1e4 }), newStat());
+  const usage = () => Object.values(stats).reduce((m, x) => ({ calls: m.calls + x.calls, tokens: m.tokens + x.tokens, seconds: m.seconds + x.seconds, costUsd: Math.round((m.costUsd + x.costUsd) * 1e4) / 1e4 }), newStat());
   let lessons = [];
   let lastViolations = [];
 
   for (let loop = 1; loop <= limits.loopAttempts; loop += 1) {
     deps.log('LOOP', `전체 시도 ${loop}/${limits.loopAttempts}`);
+    const inc = loop === 1 ? incremental : null;
+    if (loop > 1 && incremental) updateTriage(dir, { escalated: '증분 실행이 통과하지 못해 전면 재작성으로 전환했다' });
     const useBase = loop === 1 && reuseScope;
     const basePlan = useBase && !levelChanged ? prevPlan : null;
-    if (!useBase) { discard(dir); chain.ids = {}; chain.started = {}; } else { rmSync(join(dir, 'stages'), { recursive: true, force: true }); }
+    if (!useBase) { discard(dir, profile); chain.ids = {}; chain.started = {}; } else { rmSync(join(dir, 'stages'), { recursive: true, force: true }); }
     mkdirSync(join(dir, 'stages'), { recursive: true });
     writeStatus(dir, { stage: 'running', loop, result: 'running', sourcesDigest: registry.digest, level, decisionsDigest, stages: stats });
 
@@ -374,7 +469,7 @@ export function runPipeline(rawDir, opts = {}, injected = {}) {
       deps.log('LOOP', `${stage} 단계가 ${r.attempts}회 안에 통과하지 못했다 — 파생 산출물을 지우고 처음부터 다시 시작한다`);
     };
     const stage = (name, extra) => {
-      const r = runStage({ name, dir, registry, cfg: cfg.stages[name], limits, deps, ctx: { decisions, lessons, basePlan, lineage, catalog, level, ...extra.ctx }, gate: extra.gate, outFile: extra.outFile, stat: stats[name], chain });
+      const r = runStage({ name, dir, registry, cfg: cfg.stages[name], limits, deps, ctx: { decisions, lessons, basePlan, lineage, catalog, level, profile, registry, extracts, upstream, ...extra.ctx }, gate: extra.gate, outFile: extra.outFile, stat: stats[name], chain });
       stats[name].result = r.ok ? 'passed' : 'failed'; stats[name].attempts = r.attempts;
       writeStatus(dir, { stage: name, loop, result: 'running', sourcesDigest: registry.digest, level, decisionsDigest, stages: stats }); // 단계마다 기록 — 중단돼도 어디까지 갔는지 남는다
       return r;
@@ -384,35 +479,45 @@ export function runPipeline(rawDir, opts = {}, injected = {}) {
     let scope = baseScope;
     if (scope) { stats.scope.result = 'reused'; mkdirSync(join(dir, 'stages'), { recursive: true }); writeFileSync(join(dir, 'stages', 'scope.json'), `${JSON.stringify(scope, null, 2)}\n`); deps.log('S3', '원본이 그대로라 이전 범위(scope.json)를 이어받는다'); }
     else {
-      const r = stage('scope', { gate: () => scopeGate(dir, registry, lineage), outFile: 'scope.json', ctx: {} });
+      const r = stage('scope', { gate: () => { const g = profile.gates.scope(dir, registry, lineage); if (!g.value) return g; const inh = inheritConditions(g.value, upstream); return { ...g, value: inh.value, violations: [...g.violations, ...scopeConditionViolations({ ...g.value, conditions: (g.value.conditions ?? []).filter((c) => !c.inherited) }, registry, profile, extracts), ...inh.violations] }; }, outFile: 'scope.json', ctx: {} });
       if (r.needsInput) return needInput('scope', r);
       if (!r.ok) { fail('scope', r); continue; }
       scope = r.value; stats.scope.result = 'passed';
+      if (upstream) writeFileSync(join(dir, 'stages', 'scope.json'), `${JSON.stringify(scope, null, 2)}\n`); // 이어받은 조건을 붙인 범위를 다음 단계가 읽는다
     }
     // S4 (+S5 validate 는 게이트 안에서)
-    const ri = stage('interpret', { gate: () => interpretGate(dir, registry, scope, level), outFile: 'workplan.draft.json', ctx: {} });
+    const ri = stage('interpret', {
+      gate: () => {
+        const g = interpretGate(dir, registry, scope, level, profile);
+        if (g.violations.length || !inc) return g;
+        const kept = preservedViolations(prevPlan, g.value, inc.impactIds); // 증분 게이트: 영향 밖 항목은 그대로여야 한다
+        return kept.length ? { violations: kept } : g;
+      }, outFile: 'workplan.draft.json', ctx: { incremental: inc } });
     if (ri.needsInput) return needInput('interpret', ri);
     if (!ri.ok) { fail('interpret', ri); continue; }
     stats.interpret.result = 'passed';
     // S6 — 비평은 해석 게이트를 통과한 계획서를 읽는다(최종 workplan.json 은 비평까지 통과한 뒤에 쓴다)
     writeFileSync(join(dir, 'stages', 'workplan.checked.json'), `${JSON.stringify(ri.value, null, 2)}\n`);
-    const rc = stage('critic', { gate: () => criticGate(dir, registry, ri.value), outFile: 'critic.json', ctx: {} });
+    const incCritic = inc && { scope: criticScope(prevPlan, ri.value, inc.impactIds), prev: inc.prev, previousRunId: inc.previousRunId };
+    const rc = stage('critic', { gate: () => criticGate(dir, registry, ri.value, incCritic), outFile: 'critic.json', ctx: { incremental: incCritic } });
     if (rc.needsInput) return needInput('critic', rc);
     if (!rc.ok) { fail('critic', rc); continue; }
     stats.critic.result = 'passed';
 
     const plan = rc.value;
-    const finalErrors = validate(dir, plan);
+    const finalErrors = [...profile.validate(dir, plan), ...planConditionViolations(plan, decidableSections(profile))];
     if (finalErrors.length) { fail('critic', { attempts: 0, violations: finalErrors }); continue; }
     writeFileSync(join(dir, 'workplan.json'), `${JSON.stringify(plan, null, 2)}\n`);
     writeFileSync(join(dir, 'scope.json'), `${JSON.stringify(scope, null, 2)}\n`);
-    render(dir); renderReview(dir);
-    writeStatus(dir, { stage: 'done', loop, result: 'passed', sourcesDigest: registry.digest, level, decisionsDigest, workplanDigest: sha256(canonical(plan)), stages: stats, usage: usage(), changedIds: changedIds(prevPlan, plan), removedQuestions: rc.removed });
+    profile.render(dir);
+    if (inc) updateTriage(dir, { outcome: 'incremental', findings: rc.findingsReport });
+    snapshotRun(dir, { registry, plan, level, decisionsDigest, keep: cfg.triage.keepRuns });
+    writeStatus(dir, { stage: 'done', loop, result: 'passed', sourcesDigest: registry.digest, level, decisionsDigest, workplanDigest: sha256(canonical(plan)), stages: stats, usage: usage(), changedIds: changedIds(prevPlan, plan), removedQuestions: rc.removed, ...(opinions.length ? { secondOpinion: { disagreed: disagreed(recorded, opinions).map((d) => d.id) } } : {}) });
     deps.log('S7', `${join(dir, 'review.html')}`);
     return { ok: true, loop, plan };
   }
 
-  discard(dir);
+  discard(dir, profile);
   writeStatus(dir, { stage: 'failed', loop: limits.loopAttempts, result: 'failed', sourcesDigest: registry.digest, level, decisionsDigest, stages: stats, usage: usage(), violations: lastViolations });
   deps.log('LOOP', `전체 ${limits.loopAttempts}회 안에 통과하지 못했다 — 파생 산출물을 삭제했다(원본·결정은 보존). 마지막 시도는 failed/ 에 있다`);
   return { ok: false, violations: lastViolations };

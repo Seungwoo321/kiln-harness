@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { runPipeline } from './lib/pipeline.mjs';
-import { validate } from './validate.mjs';
+import { validate } from '../profiles/fe-workplan/validate.mjs';
 import { decide } from './decide.mjs';
 import { register } from './register.mjs';
 import { extract } from './extract.mjs';
@@ -13,14 +13,14 @@ import { buildLineage } from './lineage.mjs';
 
 const ref = [{ sourceId: 'plan1', locator: 'L1-2' }];
 const html = (extra = '') => `<html><body>\n<h1 id="a">화면</h1>\n<p>본문 마스킹은 부분 마스킹</p>\n${extra}</body></html>\n`;
-const scopeOut = () => ({ surfaces: [{ id: 'S1', title: '화면', entry: '/x', change: 'new', sourceRefs: ref }], excluded: [] });
+const scopeOut = () => ({ surfaces: [{ id: 'S1', title: '화면', entry: '/x', change: 'new', sourceRefs: ref }], excluded: [], conditions: [], nonConditions: [{ sourceId: 'plan1', locator: 'L1-500', reason: '픽스처 — 조건 없음' }] });
 const draftOut = (extra = {}) => ({
-  title: 'T', summary: 'S', newFiles: [], surfaces: scopeOut().surfaces, excluded: [],
+  title: 'T', summary: 'S', newFiles: [{ file: 'src/a.tsx', reason: '새 화면' }], surfaces: scopeOut().surfaces, excluded: [],
   requirements: [{ id: 'R1', surface: 'S1', statement: '마스킹', acceptance: ['a'], basis: 'source', sourceRefs: ref }],
   states: [{ id: 'ST1', surface: 'S1', region: 'r', state: 's', condition: 'c', display: 'd', basis: 'source', sourceRefs: ref }],
   components: [{ id: 'C1', surface: 'S1', name: 'A', file: 'src/a.tsx', fileStatus: 'new', ds: { component: null, match: 'custom', reason: '없다' }, sourceRefs: ref }],
   apiBindings: [], i18n: [], gaps: [{ id: 'G1', surface: 'S1', current: 'c', target: 't' }],
-  questions: [{ id: 'Q1', to: 'plan', question: '마스킹 범위?', options: [], assumption: '전체', impact: ['R1'], kind: 'confirm', claimType: 'wrong', evidence: '본문이 모호함', sourceRefs: ref }],
+  questions: [{ id: 'Q1', to: 'plan', question: '마스킹 범위?', options: [], whyExternal: '어느 원본도 정하지 않아 담당자만 정할 수 있다', assumption: '전체', impact: ['R1'], kind: 'confirm', claimType: 'wrong', evidence: '본문이 모호함', sourceRefs: ref, searched: [{ sourceId: 'plan1', scope: '전체' }] }],
   tasks: [{ id: 'T1', title: '작업', files: ['src/a.tsx'], dependsOn: [], covers: ['S1', 'C1', 'R1', 'ST1', 'G1'], changeKind: 'new-page' }],
   ...extra,
 });
@@ -61,7 +61,7 @@ function previousCase() {
 
 const followUp = (root, content, name = 'next') => makeCase(root, name, 'fx-2', content, 'prev');
 const lineageDraft = (over = {}) => draftOut({
-  questions: [{ id: 'Q2', to: 'plan', question: '아직 모호', options: [], assumption: 'x', impact: ['R1'], kind: 'confirm', claimType: 'wrong', evidence: '본문이 모호함', sourceRefs: ref }],
+  questions: [{ id: 'Q2', to: 'plan', question: '아직 모호', options: [], whyExternal: '어느 원본도 정하지 않아 담당자만 정할 수 있다', assumption: 'x', impact: ['R1'], kind: 'confirm', claimType: 'wrong', evidence: '본문이 모호함', sourceRefs: ref, searched: [{ sourceId: 'plan1', scope: '전체' }] }],
   lineage: { previous: 'fx-1', inherited: [{ ref: 'R1', status: 'kept', note: '전체 마스킹 유지', target: 'R1' }], resolved: [{ ref: 'Q1', status: 'still-open', note: '새 원본에도 없음', question: 'Q2' }] },
   ...over,
 });

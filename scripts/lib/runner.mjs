@@ -3,7 +3,7 @@
 // 에이전트는 파일을 쓰고(결과물), 최종 응답은 작은 상태 JSON 이다. 결과물의 합격 여부는 스크립트(게이트)가 판정한다.
 import { spawn, execFileSync } from 'node:child_process';
 import { writeFileSync, mkdirSync, readFileSync, existsSync, rmSync, accessSync, openSync, closeSync, constants } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 export const STATUS_SCHEMA = {
   type: 'object',
@@ -32,8 +32,11 @@ const CLAUDE_TOOLS = 'Read,Grep,Glob,Write,Edit,Bash';
 // 카탈로그가 알려 주는 읽기 명령은 `git -C <repo> show ...` 형태라 `git show:*` 로는 매치되지 않는다(dontAsk 에서 조용히 거부된다).
 // 와일드카드(`git -C * show *`)는 `git -C x commit -m "show"` 까지 매치하므로, 등록된 저장소 경로를 규칙에 직접 박는다.
 export const gitReadRules = (repos = []) => repos.flatMap((r) => ['show', 'ls-tree', 'grep', 'cat-file'].map((c) => `Bash(git -C ${r} ${c}:*)`));
-export const claudeAllowed = (extraBash = []) => [
-  'Read', 'Grep', 'Glob', 'Write(stages/**)', 'Edit(stages/**)',
+// 쓰기 규칙은 상대경로(stages/**)가 작업 디렉터리 기준이라, 에이전트가 Bash 에서 `cd` 로 디렉터리를 옮기면 사례 폴더 쓰기가 거부된다(실측: 플러그인 폴더로 cd 한 뒤 workplan.draft.json 쓰기 거부).
+// 절대경로 규칙(`//` 접두 = 파일시스템 루트 기준)을 함께 둬 작업 디렉터리가 바뀌어도 사례 폴더 stages/ 쓰기는 허용한다.
+export const stagesWriteRules = (cwd) => (cwd ? [`Write(//${resolve(cwd).replace(/^\//, '')}/stages/**)`, `Edit(//${resolve(cwd).replace(/^\//, '')}/stages/**)`] : []);
+export const claudeAllowed = (extraBash = [], cwd = '') => [
+  'Read', 'Grep', 'Glob', 'Write(stages/**)', 'Edit(stages/**)', ...stagesWriteRules(cwd),
   'Bash(git show:*)', 'Bash(git ls-tree:*)', 'Bash(git grep:*)', 'Bash(git cat-file:*)', 'Bash(sed:*)', 'Bash(head:*)', 'Bash(wc:*)', 'Bash(ls:*)',
   ...extraBash,
 ];
@@ -45,15 +48,16 @@ export function buildCommand(spec) {
   if (runner === 'claude') {
     const sessionArgs = session?.mode === 'resume' ? ['--resume', session.id] : session?.mode === 'new' ? ['--session-id', session.id] : ['--no-session-persistence'];
     // stream-json: 도구 호출이 줄 단위로 로그에 쌓여 진행 상황을 볼 수 있다. 마지막 줄(result)이 json 형식과 같다.
-    const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', ...sessionArgs,
+    // 프롬프트는 stdin 으로 준다(input). 인자로 넘기면 큰 사례에서 OS 인자 한도(E2BIG)를 넘는다.
+    const args = ['-p', '--output-format', 'stream-json', '--verbose', ...sessionArgs,
       '--json-schema', JSON.stringify(STATUS_SCHEMA), '--append-system-prompt', role,
       // 앰비언트 컨텍스트(전역 규칙·훅·스킬·MCP)를 끊는다 — 실측 약 2.8만 → 3천 토큰.
       '--setting-sources', 'project', '--disable-slash-commands', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-      '--exclude-dynamic-system-prompt-sections', '--permission-mode', 'dontAsk', '--tools', CLAUDE_TOOLS, '--allowedTools', ...claudeAllowed(gitReadRules(gitRepos))];
+      '--exclude-dynamic-system-prompt-sections', '--permission-mode', 'dontAsk', '--tools', CLAUDE_TOOLS, '--allowedTools', ...claudeAllowed(gitReadRules(gitRepos), cwd)];
     if (model) args.push('--model', model);
     if (effort) args.push('--effort', effort);
     for (const d of addDirs) args.push('--add-dir', d);
-    return { cmd: process.env.KH_CLAUDE || 'claude', args, cwd };
+    return { cmd: process.env.KH_CLAUDE || 'claude', args, cwd, input: prompt };
   }
   if (runner === 'codex') {
     // codex 에는 시스템 프롬프트 추가 플래그가 없어 역할을 프롬프트 앞에 붙인다. 읽기는 전체, 쓰기는 작업 디렉터리뿐(workspace-write).
@@ -64,8 +68,8 @@ export function buildCommand(spec) {
     if (model) args.push('-m', model);
     if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
     if (resume) args.push(session.id);
-    args.push(`${role}\n\n---\n\n${prompt}`);
-    return { cmd: process.env.KH_CODEX || 'codex', args, cwd };
+    args.push('-'); // '-' = 프롬프트를 stdin 에서 읽는다
+    return { cmd: process.env.KH_CODEX || 'codex', args, cwd, input: `${role}\n\n---\n\n${prompt}` };
   }
   throw new Error(`알 수 없는 runner — ${runner} (claude|codex)`);
 }
@@ -101,14 +105,17 @@ export function runAgent(spec) {
   const lastFile = join(work, '.last-message.json');
   const logFile = join(work, `.agent-${spec.logName ?? spec.runner}.log`);
   writeFileSync(schemaFile, JSON.stringify(STATUS_SCHEMA));
-  const { cmd, args, cwd } = buildCommand({ ...spec, schemaFile });
+  const { cmd, args, cwd, input } = buildCommand({ ...spec, schemaFile });
+  const inputFile = join(work, '.prompt.txt');
+  writeFileSync(inputFile, input);
   const finalArgs = spec.runner === 'codex' ? [...args.slice(0, -1), '-o', lastFile, args.at(-1)] : args;
   rmSync(lastFile, { force: true });
   const started = Date.now();
   const env = cleanEnv();
   const fd = openSync(logFile, 'w');
+  const inFd = openSync(inputFile, 'r');
   let child;
-  try { child = spawn(which(cmd, env.PATH), finalArgs, { cwd, env, stdio: ['ignore', fd, fd] }); } finally { closeSync(fd); }
+  try { child = spawn(which(cmd, env.PATH), finalArgs, { cwd, env, stdio: [inFd, fd, fd] }); } finally { closeSync(fd); closeSync(inFd); }
   child.on('error', () => {}); // 실행 파일이 없으면 pid 가 없다 — 아래에서 판정한다
   const deadline = started + (spec.timeoutSec ?? 1800) * 1000;
   let timedOut = false;

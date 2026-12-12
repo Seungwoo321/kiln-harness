@@ -7,7 +7,9 @@
 // spec = {
 //   "case": "kebab-case-이름",                     // 필수
 //   "brief": "이번 작업이 무엇인지 1~3줄",            // 선택 — 모든 단계 프롬프트의 '작업 주제'
+//   "purpose": "fe-workplan",                       // 선택 — 목적 프로파일(없으면 fe-workplan)
 //   "previous": { "case": "이전-사례", "supersedes": {"새id": "이전id"} },   // 선택 — 후속 작업
+//   "upstream": { "case": "앞-단계-사례" },          // 선택 — 앞 단계 목적 사례(requirements → design-review → fe-workplan)의 조건·결정·미결을 이어받는다
 //   "items": [
 //     { "path": "/abs/기획.html", "role": "plan", "mode": "copy|reference", "id": "선택", "note": "선택", "kind": "선택(자동 판별 덮어쓰기)" },
 //     { "path": "/abs/코드레포", "role": "implementation", "ref": "origin/main", "paths": ["src"], "note": "백엔드" }   // git 레포 → code(커밋 고정)
@@ -17,13 +19,14 @@ import { readFileSync, writeFileSync, existsSync, statSync, mkdirSync, copyFileS
 import { join, resolve, basename, extname, dirname } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_PURPOSE, purposes, profileById } from './lib/profile.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const ROLES = ['plan', 'design', 'contract', 'implementation', 'context'];
+const ROLES = ['plan', 'design', 'contract', 'implementation', 'design-system', 'context', 'subject'];
 const COPY_LIMIT = 25 * 1024 * 1024;
 const SUPPORTED = {
   plan: '.html .htm .docx .md .txt', design: '.html .htm .js .jsx .ts .tsx .css .svg', contract: '.yaml .yml .json (또는 git 레포)',
-  implementation: 'git 레포(디렉터리)', context: '.md .txt .docx .html .htm',
+  implementation: 'git 레포(디렉터리)', 'design-system': 'git 레포(디자인 시스템 패키지 디렉터리)', context: '.md .txt .docx .html .htm', subject: '.md .txt .docx .html .htm',
 };
 
 // 역할 × 확장자 → register 의 kind. 이미지·PDF 처럼 읽을 수 없는 형식은 거부하고 변환을 안내한다.
@@ -35,7 +38,7 @@ export function detectKind(role, file) {
   if (role === 'plan') { if (html) return 'plan-html'; if (ext === '.docx') return 'plan-doc'; if (text) return 'context-doc'; }
   if (role === 'design') { if (html) return 'design-html'; if (asset) return 'design-asset'; }
   if (role === 'contract') { if (['.yaml', '.yml', '.json'].includes(ext)) return 'api-contract'; }
-  if (role === 'context') { if (text) return 'context-doc'; if (ext === '.docx') return 'plan-doc'; if (html) return 'plan-html'; }
+  if (role === 'context' || role === 'subject') { if (text) return 'context-doc'; if (ext === '.docx') return 'plan-doc'; if (html) return 'plan-html'; }
   return null;
 }
 
@@ -65,6 +68,7 @@ export function classify(spec) {
   const warnings = [];
   if (!spec?.case || !/^[a-z0-9][a-z0-9-]*$/.test(spec.case)) errors.push('case 는 영문 소문자·숫자·하이픈 이름이어야 함 (예: notification-channel)');
   if (!Array.isArray(spec?.items) || spec.items.length === 0) errors.push('items 가 비었음 — 참조할 자료가 하나도 없다');
+  if (spec?.purpose !== undefined && !purposes().includes(spec.purpose)) errors.push(`purpose 는 ${purposes().join('|')} 중 하나 (${spec.purpose})`);
   const used = new Set();
   const items = (spec?.items ?? []).map((raw, i) => {
     const w = `items[${i}]`;
@@ -80,12 +84,12 @@ export function classify(spec) {
         errors.push(`${w}: git 레포가 아닌 폴더는 통째로 받지 않는다 — 읽을 파일을 하나씩 지정한다 (${basename(item.path)}: ${names}…)`);
         return null;
       }
-      if (!['implementation', 'contract'].includes(item.role)) warnings.push(`${w}: git 레포를 ${item.role} 역할로 등록한다 — 보통 implementation·contract 이다`);
+      if (!['implementation', 'contract', 'design-system'].includes(item.role)) warnings.push(`${w}: git 레포를 ${item.role} 역할로 등록한다 — 보통 implementation·contract·design-system 이다`);
       const sub = root === item.path ? [] : [item.path.slice(root.length + 1)];
       out = { kind: 'code', repo: root, ref: item.ref ?? 'HEAD', paths: item.paths?.length ? item.paths : sub, mode: 'reference' };
     } else {
       const kind = item.kind ?? detectKind(item.role, item.path);
-      if (!kind) { errors.push(`${w}: ${item.role} 역할로 읽을 수 없는 형식 — ${basename(item.path)}. 지원: ${SUPPORTED[item.role]} (이미지·PDF 는 텍스트나 HTML 로 변환해서 준다)`); return null; }
+      if (!kind) { errors.push(`${w}: ${item.role} 역할로 읽을 수 없는 형식 — ${basename(item.path)}. 지원: ${SUPPORTED[item.role]} (PDF 는 원본의 표·비고·각주 관계를 보존하고 페이지 대조한 Markdown(.md)으로, 이미지는 HTML 로 변환해서 준다 — skills/start/SKILL.md 의 PDF 입력 변환 참고)`); return null; }
       const mode = item.mode ?? (st.size > COPY_LIMIT ? 'reference' : 'copy');
       out = { kind, mode, bytes: st.size };
     }
@@ -94,8 +98,9 @@ export function classify(spec) {
     used.add(id);
     return { id, role: item.role, note: item.note ?? null, source: item.path, ...out };
   }).filter(Boolean);
-  if (!items.some((x) => x.role === 'plan')) errors.push('plan(기획) 역할의 자료가 없다 — 요구사항의 출처가 없으면 시작할 수 없다');
-  for (const r of ['design', 'contract', 'implementation']) if (!items.some((x) => x.role === r)) warnings.push(`${r} 역할의 자료가 없다 — 카탈로그가 그 부재를 에이전트에게 알린다`);
+  if (!spec?.upstream && !items.some((x) => x.role === 'plan')) errors.push('plan(기획) 역할의 자료가 없다 — 요구사항의 출처가 없으면 시작할 수 없다');
+  const expected = spec?.purpose && purposes().includes(spec.purpose) ? profileById(spec.purpose).expectedRoles : profileById(DEFAULT_PURPOSE).expectedRoles;
+  for (const r of expected) if (!items.some((x) => x.role === r)) warnings.push(`${r} 역할의 자료가 없다 — 카탈로그가 그 부재를 에이전트에게 알린다`);
   return { items, errors, warnings };
 }
 
@@ -117,7 +122,7 @@ export function materialize(spec, root, { force = false } = {}) {
     }
     return { id: it.id, kind: it.kind, role: it.role, path, ...(it.note ? { note: it.note } : {}) };
   });
-  writeFileSync(join(dir, 'inputs.json'), `${JSON.stringify({ caseId: spec.case, ...(spec.brief ? { brief: spec.brief } : {}), ...(spec.previous ? { previous: spec.previous } : {}), inputs }, null, 2)}\n`);
+  writeFileSync(join(dir, 'inputs.json'), `${JSON.stringify({ caseId: spec.case, ...(spec.brief ? { brief: spec.brief } : {}), ...(spec.purpose ? { purpose: spec.purpose } : {}), ...(spec.previous ? { previous: spec.previous } : {}), ...(spec.upstream ? { upstream: spec.upstream } : {}), inputs }, null, 2)}\n`);
   return dir;
 }
 
@@ -134,7 +139,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const { items, errors, warnings } = classify(spec);
   const table = items.map((x) => `  ${x.id.padEnd(22)} ${x.role.padEnd(15)} ${x.kind.padEnd(13)} ${x.kind === 'code' ? `git ${x.repo} @ ${x.ref}${x.paths.length ? ` [${x.paths.join(', ')}]` : ''}` : `${x.mode === 'copy' ? '복사' : '참조'} ← ${x.source}`}`).join('\n');
   if (errors.length) { process.stderr.write(`입력 정의를 만들 수 없다:\n${errors.map((e) => `  ✗ ${e}`).join('\n')}\n`); process.exit(1); }
-  process.stdout.write(`사례: ${spec.case}  (폴더 ${join(root, spec.case)})\n${spec.brief ? `주제: ${spec.brief}\n` : ''}자료 ${items.length}건:\n${table}\n`);
+  process.stdout.write(`사례: ${spec.case}  (폴더 ${join(root, spec.case)})\n${spec.brief ? `주제: ${spec.brief}\n` : ''}목적: ${spec.purpose ?? DEFAULT_PURPOSE}\n자료 ${items.length}건:\n${table}\n`);
   if (warnings.length) process.stdout.write(`경고:\n${warnings.map((w) => `  ! ${w}`).join('\n')}\n`);
   if (argv.includes('--dry')) { process.stdout.write('(dry — 아무것도 만들지 않았다)\n'); process.exit(0); }
 

@@ -42,6 +42,8 @@ test('분류: 거부 사유를 모아서 알려 준다', () => {
   const text = bad.errors.join('\n');
   assert.ok(text.includes('case 는 영문 소문자') && text.includes('읽을 수 없는 형식') && text.includes('경로가 없음') && text.includes('git 레포가 아닌 폴더') && text.includes('role 은'));
   assert.ok(text.includes('plan(기획) 역할의 자료가 없다'));
+  assert.ok(classify({ case: 'c1', purpose: 'no-such', items: [{ path: m.plan, role: 'plan' }] }).errors.some((e) => e.includes('purpose 는')));
+  assert.deepEqual(classify({ case: 'c1', purpose: 'fe-workplan', items: [{ path: m.plan, role: 'plan' }] }).errors, []);
 });
 
 test('분류: 한글 파일명은 역할-순번 id 로, 없는 역할은 경고로 알린다', () => {
@@ -107,7 +109,7 @@ test('명령줄: 만들고 등록·추출·카탈로그까지 돌려 미리보�
   const ops = JSON.parse(readFileSync(join(dir, 'extract', 'api.json'), 'utf8')).anchors.filter((a) => a.type === 'operation');
   assert.deepEqual(ops.map((a) => a.value), ['listThings']); // 파일로 들어온 API 스펙에서 operation 추출
   const cat = JSON.parse(readFileSync(join(dir, 'references.json'), 'utf8'));
-  assert.equal(cat.brief, '샘플 작업'); assert.deepEqual(cat.missingRoles, []);
+  assert.equal(cat.brief, '샘플 작업'); assert.deepEqual(cat.missingRoles, ['design-system']); // 샘플에 DS 레포가 없다
   const bad = spawnSync('node', [CLI, '--spec', specFile, '--root', root], { encoding: 'utf8' });
   assert.equal(bad.status, 1); assert.ok(bad.stderr.includes('이미 있는 사례'));
 });

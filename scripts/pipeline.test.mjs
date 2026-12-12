@@ -3,18 +3,23 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runPipeline, loadConfig } from './lib/pipeline.mjs';
-import { buildCatalog } from './catalog.mjs';
+import { runPipeline, loadConfig, buildPrompt } from './lib/pipeline.mjs';
+import { profileById } from './lib/profile.mjs';
+import { buildCatalog, catalogText } from './catalog.mjs';
 import { register } from './register.mjs';
 import { extract } from './extract.mjs';
 import { execFileSync } from 'node:child_process';
 import { buildCommand, cleanEnv, which } from './lib/runner.mjs';
 import { decide } from './decide.mjs';
+import { validate } from '../profiles/fe-workplan/validate.mjs';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const HERE = dirname(fileURLToPath(import.meta.url));
 
 const ref = [{ sourceId: 'plan1', locator: 'L1-2' }];
-const scopeOut = () => ({ surfaces: [{ id: 'S1', title: '화면', entry: '/x', change: 'new', sourceRefs: ref }], excluded: [] });
+const scopeOut = () => ({ surfaces: [{ id: 'S1', title: '화면', entry: '/x', change: 'new', sourceRefs: ref }], excluded: [], conditions: [], nonConditions: [{ sourceId: 'plan1', locator: 'L1-500', reason: '픽스처 — 조건 없음' }] });
 const draftOut = () => ({
-  title: 'T', summary: 'S', newFiles: [],
+  title: 'T', summary: 'S', newFiles: [{ file: 'src/a.tsx', reason: '새 화면' }],
   surfaces: scopeOut().surfaces, excluded: [],
   requirements: [{ id: 'R1', surface: 'S1', statement: '요구', acceptance: ['a'], basis: 'source', sourceRefs: ref }],
   states: [{ id: 'ST1', surface: 'S1', region: 'r', state: 's', condition: 'c', display: 'd', basis: 'source', sourceRefs: ref }],
@@ -22,7 +27,7 @@ const draftOut = () => ({
   apiBindings: [], i18n: [], gaps: [{ id: 'G1', surface: 'S1', current: 'c', target: 't' }], questions: [],
   tasks: [{ id: 'T1', title: '작업', files: ['src/a.tsx'], dependsOn: [], covers: ['S1', 'C1', 'R1', 'ST1', 'G1'], changeKind: 'new-page' }],
 });
-const criticOut = () => ({ findings: [{ id: 'F-001', severity: 'medium', origin: 'design', target: 'R1', message: 'm', evidence: 'plan1 L1', recommendation: 'r', stance: 'ask-design' }] });
+const criticOut = () => ({ findings: [{ id: 'F-001', severity: 'medium', origin: 'design', target: 'R1', message: 'm', evidence: 'plan1 L1', recommendation: 'r', stance: 'ask-design', ask: { undecided: 'u', whyExternal: 'w', affects: ['R1'] } }] });
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'kh-pipe-'));
@@ -56,9 +61,13 @@ test('정상 흐름: 범위 → 해석 → 비평 → 렌더, 상태 기록', ()
   const { dir } = fixture(); const agent = fakeAgent();
   const r = go(dir, agent);
   assert.equal(r.ok, true);
-  for (const call of agent.calls) assert.ok(call.spec.role.includes('한 문장에는 한 가지 내용'));
+  const guidance = readFileSync(join(HERE, '../docs/writing.md'), 'utf8');
+  assert.ok(guidance.trim());
+  for (const { stage, spec } of agent.calls) {
+    assert.equal(spec.role, `${profileById('fe-workplan').role(stage)}\n\n${guidance}`);
+  }
   const plan = JSON.parse(readFileSync(join(dir, 'workplan.json'), 'utf8'));
-  assert.equal(plan.schemaVersion, 2); assert.equal(plan.findings.length, 1); assert.equal(plan.tasks[0].changeKind, 'new-page');
+  assert.equal(plan.schemaVersion, 4); assert.equal(plan.findings.length, 1); assert.equal(plan.tasks[0].changeKind, 'new-page');
   for (const f of ['review.html', 'WORKPLAN.md', 'WORKPLAN.html', 'scope.json']) assert.ok(existsSync(join(dir, f)), f);
   const status = JSON.parse(readFileSync(join(dir, 'run-status.json'), 'utf8'));
   assert.equal(status.result, 'passed'); assert.equal(status.usage.calls, 3); assert.equal(status.stages.interpret.result, 'passed');
@@ -140,6 +149,25 @@ test('결정만 바뀌면 범위는 이어받고 기존 계획서 위에서 해�
   assert.ok(Array.isArray(JSON.parse(readFileSync(join(dir, 'run-status.json'), 'utf8')).changedIds));
 });
 
+test('사용자 결정이 이어받은 이전 지적 id 와 새 비평의 id 가 겹쳐도, 결정은 그대로 두고 새 지적에 겹치지 않는 id 를 매긴다(재시도 포함)', () => {
+  const { dir } = fixture(); assert.equal(go(dir, fakeAgent()).ok, true);
+  decide(dir, 'F-001', 'decided', '원본대로 한다', { origin: 'user' });
+  const before = readFileSync(join(dir, 'decisions.json'), 'utf8');
+  const kept = { id: 'F-001', kind: 'answered-by-source', statement: '원본대로 한다', rationale: '사용자 결정', sourceRefs: ref };
+  const agent = fakeAgent({
+    interpret: () => ({ ...draftOut(), decisions: [kept] }),
+    critic: (n) => ({ findings: [{ ...criticOut().findings[0], ...(n === 1 ? { evidence: '' } : {}) }] }), // 1회차는 다른 위반으로 재시도, 2회차도 비평은 F-001 을 쓴다
+  });
+  const r = go(dir, agent, { force: true });
+  assert.equal(r.ok, true);
+  assert.equal(agent.calls.filter((c) => c.stage === 'critic').length, 2);
+  const plan = JSON.parse(readFileSync(join(dir, 'workplan.json'), 'utf8'));
+  assert.deepEqual(plan.decisions, [kept]);
+  assert.deepEqual(plan.findings.map((f) => [f.id, f.target, f.message]), [['F-002', 'R1', 'm']]);
+  assert.equal(readFileSync(join(dir, 'decisions.json'), 'utf8'), before);
+  assert.ok(validate(dir, { ...plan, findings: [{ ...plan.findings[0], id: 'F-001' }] }).includes('findings[0]: id 중복 — F-001'), '실제 중복 id 검사는 그대로');
+});
+
 test('비평의 지적에 근거(evidence)가 없으면 막힌다', () => {
   const { dir } = fixture();
   const agent = fakeAgent({ critic: (n) => { if (n === 1) return { findings: [{ ...criticOut().findings[0], evidence: '' }] }; } });
@@ -153,13 +181,17 @@ test('러너 명령: claude 와 codex 는 같은 입력으로 각자의 플래�
   assert.ok(c.args.includes('--json-schema') && c.args.includes('--no-session-persistence') && c.args.includes('--strict-mcp-config'));
   assert.equal(c.args[c.args.indexOf('--model') + 1], 'm1'); assert.equal(c.args[c.args.indexOf('--effort') + 1], 'high');
   assert.ok(c.args.includes('Write(stages/**)')); assert.ok(!c.args.includes('--dangerously-skip-permissions'));
+  // 절대경로 규칙: 에이전트가 cd 해도 사례 폴더 쓰기 허용
+  assert.ok(c.args.includes('Write(//c/stages/**)') && c.args.includes('Edit(//c/stages/**)'));
   assert.ok(c.args.includes('--add-dir'));
   assert.ok(c.args.includes('Bash(git -C /r show:*)') && c.args.includes('Bash(git -C /r grep:*)'));
   assert.ok(!c.args.some((a) => /git -C \*|commit|push|checkout/.test(a)));
   const x = buildCommand({ ...spec, runner: 'codex' });
   assert.equal(x.args[0], 'exec'); assert.ok(x.args.includes('--output-schema') && x.args.includes('--ephemeral'));
   assert.equal(x.args[x.args.indexOf('-m') + 1], 'm1'); assert.ok(x.args.includes('model_reasoning_effort=high'));
-  assert.ok(x.args.at(-1).startsWith('ROLE') && x.args.at(-1).endsWith('P'));
+  assert.equal(x.args.at(-1), '-'); assert.ok(x.input.startsWith('ROLE') && x.input.endsWith('P'));
+  // 프롬프트는 인자가 아니라 stdin(input)으로 간다 — 큰 프롬프트의 E2BIG 방지
+  assert.equal(c.input, 'P'); assert.ok(!c.args.includes('P'));
   assert.ok(!x.args.includes('--add-dir'));
   assert.throws(() => buildCommand({ ...spec, runner: 'bogus' }), /runner/);
   assert.ok(!buildCommand({ ...spec, runner: 'claude', model: undefined }).args.includes('--model'));
@@ -266,7 +298,7 @@ test('참조 카탈로그: 파일·코드 레포의 접근 방법과 없는 자�
   const plan = c.sources.find((s) => s.id === 'plan1'); const be = c.sources.find((s) => s.id === 'be');
   assert.equal(plan.access, 'file'); assert.ok(plan.location.startsWith('사례 폴더 안')); assert.ok(plan.lines > 0);
   assert.equal(be.access, 'git'); assert.ok(be.read.some((r) => r.includes('git -C') && r.includes('grep')));
-  assert.deepEqual(c.missingRoles.sort(), ['context', 'contract', 'design']);
+  assert.deepEqual(c.missingRoles.sort(), ['context', 'contract', 'design', 'design-system']);
   assert.ok(c.warnings.some((w) => w.startsWith('contract:') && w.includes('단정하지 않는다')));
   assert.ok(existsSync(join(dir, 'references.json')));
 });
@@ -275,6 +307,25 @@ test('참조 카탈로그는 모든 단계의 프롬프트에 들어가고, 없�
   const { dir } = fixture(); const agent = fakeAgent(); go(dir, agent);
   for (const c of agent.calls) assert.ok(c.prompt.includes('[참조 카탈로그') && c.prompt.includes('missingInputs') && c.prompt.includes('plan1 (plan, plan-html)'));
   assert.ok(agent.calls[0].prompt.includes('계약') && agent.calls[0].prompt.includes('없는 자료'));
+});
+
+test('쓰기 권한 거부 보고는 입력 보강이 아니라 재시도로 처리한다', () => {
+  const { dir } = fixture();
+  const agent = fakeAgent({ interpret: (n) => (n === 1 ? 'denied' : undefined) });
+  const run = agent.run;
+  // 첫 해석 시도만 쓰기 거부를 보고하게 감싼다(가짜 에이전트의 'needs-input' 분기와 같은 형태).
+  const wrapped = (spec) => {
+    const r = run(spec);
+    if (spec.prompt.includes('workplan.draft') && agent.calls.filter((c) => c.stage === 'interpret').length === 1) {
+      return { ok: true, status: { status: 'blocked', message: '쓰기 거부', missingInputs: ['workplan.draft.json 쓰기 권한 — Write 도구가 거부됨'] }, tokens: 1, seconds: 0, costUsd: 0 };
+    }
+    return r;
+  };
+  const r = runPipeline(dir, { env: {} }, { runAgent: wrapped, log: () => {} });
+  assert.equal(r.ok, true); // 입력 보강으로 멈추지 않고 재시도해 통과한다
+  const interprets = agent.calls.filter((c) => c.stage === 'interpret');
+  assert.equal(interprets.length, 2);
+  assert.ok(interprets[1].prompt.includes('쓰기 거부') && interprets[1].prompt.includes(join(dir, 'stages')) && interprets[1].prompt.includes('cd'));
 });
 
 test('필요한 자료가 입력에 없다고 알리면 재시도하지 않고 입력 보강을 요청한다', () => {
@@ -287,4 +338,96 @@ test('필요한 자료가 입력에 없다고 알리면 재시도하지 않고 �
   const status = JSON.parse(readFileSync(join(dir, 'run-status.json'), 'utf8'));
   assert.equal(status.result, 'needs-input'); assert.equal(status.missingInputs.length, 1);
   assert.ok(existsSync(join(dir, 'stages', 'scope.json'))); // 지금까지의 작업은 보존한다
+});
+
+test('해석 게이트: 초안 본문이 없는 id(특히 F-)를 가리키면 위반이고, 다음 시도에서 고치면 통과한다', () => {
+  const { dir } = fixture();
+  const agent = fakeAgent({ interpret: (n) => { if (n === 1) { const d = draftOut(); d.summary = '이름 목록 조회는 findings F-01 로 백엔드에 확인한다'; return d; } } });
+  const r = go(dir, agent);
+  assert.equal(r.ok, true);
+  const second = agent.calls.filter((c) => c.stage === 'interpret')[1];
+  assert.ok(second.prompt.includes('계획서에 없는 id 를 가리킴 — F-01') && second.prompt.includes('questions 로 올린다'));
+});
+
+test('해석 게이트: fileStatus:new 컴포넌트와 task 파일은 newFiles 에 있어야 하고, newFiles 는 어느 task 에든 쓰여야 한다', () => {
+  const { dir } = fixture();
+  const agent = fakeAgent({ interpret: (n) => {
+    if (n === 1) { const d = draftOut(); d.newFiles = []; return d; }
+    if (n === 2) { const d = draftOut(); d.newFiles.push({ file: 'src/orphan.ts', reason: '아무 task 도 안 씀' }); return d; }
+  } });
+  const r = go(dir, agent);
+  assert.equal(r.ok, true);
+  const [, second, third] = agent.calls.filter((c) => c.stage === 'interpret');
+  assert.ok(second.prompt.includes('fileStatus:new 인데 newFiles 에 없음 — src/a.tsx'));
+  assert.ok(third.prompt.includes('newFiles:src/orphan.ts: 어느 task 의 files 에도 없음'));
+});
+
+test('등록: 코드 입력 안에 OpenAPI 가 있는데 contract 역할이 없으면 등록을 거부하고, contract 로 따로 등록하면 통과한다', () => {
+  const { dir } = fixture();
+  const repo = mkdtempSync(join(tmpdir(), 'kh-repo-')); mkdirSync(join(repo, 'src', 'api'), { recursive: true });
+  writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+  writeFileSync(join(repo, 'src', 'api', 'openapi.yaml'), 'openapi: 3.0.0\npaths:\n  /x:\n    get:\n      operationId: getX\n');
+  execFileSync('git', ['-C', repo, 'init', '-q']); execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.email=a@b', '-c', 'user.name=t', 'commit', '-qm', 'i']);
+  const inputs = JSON.parse(readFileSync(join(dir, 'inputs.json'), 'utf8'));
+  inputs.inputs.push({ id: 'fe', kind: 'code', role: 'implementation', repo, ref: 'HEAD', paths: ['src'], fetch: false });
+  writeFileSync(join(dir, 'inputs.json'), JSON.stringify(inputs));
+  const run = () => { try { execFileSync('node', [join(HERE, 'register.mjs'), dir], { encoding: 'utf8', stdio: 'pipe' }); return { code: 0 }; } catch (e) { return { code: e.status, err: String(e.stderr) }; } };
+  const refused = run();
+  assert.equal(refused.code, 2); assert.ok(refused.err.includes('contract 역할로 등록되지 않았습니다') && refused.err.includes('src/api/openapi.yaml'));
+  inputs.inputs.push({ id: 'api', kind: 'code', role: 'contract', repo, ref: 'HEAD', paths: ['src/api/openapi.yaml'], fetch: false });
+  writeFileSync(join(dir, 'inputs.json'), JSON.stringify(inputs));
+  assert.equal(run().code, 0);
+  extract(dir);
+  assert.ok(JSON.parse(readFileSync(join(dir, 'extract', 'api.json'), 'utf8')).anchors.some((a) => a.type === 'operation' && a.value === 'getX'));
+});
+
+test('디자인 시스템 역할: export·props 인덱스를 만들고 카탈로그가 인덱스 우선 읽기를 안내한다', () => {
+  const { dir } = fixture();
+  const repo = mkdtempSync(join(tmpdir(), 'kh-ds-')); mkdirSync(join(repo, 'ui', 'Button'), { recursive: true });
+  writeFileSync(join(repo, 'ui', 'Button', 'Button.tsx'), 'export interface ButtonProps extends Base {\n  variant?: "a" | "b";\n  disabled?: boolean;\n  onClick: () => void;\n}\nexport function Button(p: ButtonProps) { return null; }\n');
+  writeFileSync(join(repo, 'ui', 'Button', 'Button.stories.tsx'), 'export interface StoryProps { x: 1 }\n');
+  writeFileSync(join(repo, 'ui', 'Button', 'variants.ts'), [
+    "import { cva } from 'class-variance-authority';",
+    "export const buttonVariants = cva('inline-flex gap-2 {x}', {",
+    '  variants: {',
+    "    variant: { primary: 'bg-a', 'outline-dark': 'border', ghost: cn('x', { y: 1 }) },",
+    "    size: { sm: 'h-8', md: 'h-10' },",
+    '  },',
+    "  defaultVariants: { variant: 'primary', size: 'md' },",
+    '});',
+    "export const tagVariants = cva('t', { variants: { tone: { info: 'i', warn: 'w' } } });",
+    "export const plain = cva('no variants');", ''].join('\n'));
+  execFileSync('git', ['-C', repo, 'init', '-q']); execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.email=a@b', '-c', 'user.name=t', 'commit', '-qm', 'i']);
+  const inputs = JSON.parse(readFileSync(join(dir, 'inputs.json'), 'utf8'));
+  inputs.inputs.push({ id: 'ds', kind: 'code', role: 'design-system', repo, ref: 'HEAD', paths: ['ui'], fetch: false });
+  writeFileSync(join(dir, 'inputs.json'), JSON.stringify(inputs));
+  register(dir); extract(dir);
+  const anchors = JSON.parse(readFileSync(join(dir, 'extract', 'ds.json'), 'utf8')).anchors;
+  const props = anchors.find((a) => a.type === 'props' && a.value === 'ButtonProps');
+  assert.deepEqual(props.props, ['variant', 'disabled', 'onClick']); assert.equal(props.file, 'ui/Button/Button.tsx');
+  assert.deepEqual(props.values, { variant: ['a', 'b'] });
+  assert.ok(!anchors.some((a) => a.type === 'props' && a.value === 'StoryProps'));
+  const variants = anchors.filter((a) => a.type === 'variants');
+  assert.deepEqual(variants.map((a) => a.value), ['buttonVariants', 'tagVariants']); // variants 키가 없는 cva 는 인덱스에 넣지 않는다
+  assert.deepEqual(variants[0].variants, { variant: ['primary', 'outline-dark', 'ghost'], size: ['sm', 'md'] });
+  assert.deepEqual(variants[0].defaults, { variant: 'primary', size: 'md' });
+  assert.equal(variants[0].file, 'ui/Button/variants.ts'); assert.equal(variants[0].line, 2);
+  assert.deepEqual(variants[1].variants, { tone: ['info', 'warn'] }); assert.equal(variants[1].defaults, undefined);
+  assert.ok(anchors.some((a) => a.type === 'export' && a.value === 'Button'));
+  const c = buildCatalog(dir);
+  assert.ok(c.sources.find((s) => s.id === 'ds').read[0].includes('export·props·variants'));
+  assert.ok(!c.missingRoles.includes('design-system'));
+  const text = catalogText(c);
+  assert.ok(text.includes('ds (design-system, code)') && text.includes('인덱스로 후보 부품') && text.includes('variants'));
+});
+
+test('렌더 증거는 프롬프트에 본문 대신 파일 위치만 싣는다(큰 시안에서 E2BIG·토큰 초과 방지)', () => {
+  const big = Array.from({ length: 5000 }, (_, i) => ({ element: `E${i}`, candidates: ['Button', 'Chip'] }));
+  const catalog = { sources: [], warnings: [], designSpec: { status: 'passed', sources: [{ sourceId: 'd', elements: 5000, interactions: 1 }], summary: [{ sourceId: 'd', interactions: [{ id: 'I1' }], candidateElements: big.length, componentCandidates: big }] } };
+  const p = buildPrompt('scope', { catalog, feedback: [], lessons: [], profile: profileById('fe-workplan') });
+  assert.ok(p.includes('design-spec/d.json'));
+  assert.ok(!p.includes('E4999'));
+  assert.ok(Buffer.byteLength(p) < 20000);
 });
