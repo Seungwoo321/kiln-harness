@@ -186,7 +186,11 @@ export function sourcesIntact(registry) {
 
 // ── 프롬프트 ────────────────────────────────────────────────────────────────
 export const feedbackBlock = (title, items) => (items.length ? `\n\n[${title}]\n${items.map((e) => `- ${e}`).join('\n')}` : '');
-const roleText = (name, profile) => (ENGINE_ROLES.includes(name) ? readFileSync(join(ROOT, 'roles', `${name}.md`), 'utf8') : profile.role(name));
+function roleText(name, profile) {
+  if (ENGINE_ROLES.includes(name)) return readFileSync(join(ROOT, 'roles', `${name}.md`), 'utf8');
+  const guidance = readFileSync(join(ROOT, 'docs', 'writing.md'), 'utf8');
+  return `${profile.role(name)}\n\n${guidance}`;
+}
 
 function lineageBlock(stage, lin) {
   const head = `\n\n[후속 사례] 이전 사례 ${lin.previous.caseId} 의 후속 작업이다. 자세한 대조 결과는 lineage.json, 이전 기록은 이전 사례 폴더(${lin.previous.case})에 있다.\n- 현재 상태의 정본은 sources.json 이 고정한 실제 코드다. 결정 근거의 정본은 이전 사례의 기록(결정·열린 확인 요청·추론 항목)이다.`;

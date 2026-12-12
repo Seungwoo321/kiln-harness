@@ -133,6 +133,7 @@ inputs.json → register → extract(조건 후보 문장) → [프로파일 준
 
 ## 문서
 
+- [작성 지침](docs/writing.md) — 범위·해석·비평 단계에서 문장의 의미와 명확성을 검토하는 기준
 - [`docs/pipeline.md`](docs/pipeline.md) — 엔진, 목적 프로파일, 조건 커버리지, 단계·게이트·실행 구조, 입력 구성
 - [`profiles/requirements/FORMAT.md`](profiles/requirements/FORMAT.md) · [`profiles/design-review/FORMAT.md`](profiles/design-review/FORMAT.md) — requirements·design-review 산출물 형식
 - [`docs/workplan-format.md`](docs/workplan-format.md) — fe-workplan 산출물 형식과 판정 규칙, 결정 기록
