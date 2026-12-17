@@ -223,6 +223,15 @@ test('응답 없는 네트워크 실패를 기록하고 취소는 제외한다',
   }
 });
 
+test('다른 origin 자산의 실패는 렌더를 멈추지 않고 external 로 남긴다', async () => {
+  const handlers = new Map();
+  const browser = { version: 'fixture', on: (name, f) => { handlers.set(name, f); return () => handlers.delete(name); }, evaluate: async () => true,
+    send: async name => { if (name === 'Page.navigate') { handlers.get('Network.requestWillBeSent')({ requestId: 'r1', request: { url: 'https://cdn.example.test/logo.svg' } }); handlers.get('Network.loadingFailed')({ requestId: 'r1', canceled: false, errorText: 'net::ERR_BLOCKED_BY_ORB' }); handlers.get('Network.responseReceived')({ requestId: 'r2', response: { url: 'https://cdn.example.test/gone.png', status: 404, headers: {} }, type: 'Image' }); } return {}; } };
+  const render = await navigate(browser, 'http://localhost/');
+  assert.deepEqual(render.external, ['404 https://cdn.example.test/gone.png', 'net::ERR_BLOCKED_BY_ORB https://cdn.example.test/logo.svg']);
+  assert.equal(handlers.size, 0);
+});
+
 function policyPlan(spec) {
   return { schemaVersion: 3, designSpecDigests: [spec.digest], surfaces: [{ sourceRefs: [{ sourceId: 'd' }] }], components: [], requirements: [{ id: 'R1', basis: 'source', category: 'ui', statement: '여러 행을 동시에 펼칠 수 있다', acceptance: ['동시 펼침'], sourceRefs: [{ sourceId: 'p', locator: 'L1' }] }], questions: [], decisions: [], designSpecs: [{ sourceId: 'd', element: 'I1', requirement: 'R1', verdict: 'strict', reason: '시안 동작', interaction: { openPolicy: 'multi' } }] };
 }
