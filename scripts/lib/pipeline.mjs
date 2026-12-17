@@ -374,6 +374,7 @@ export function runPipeline(rawDir, opts = {}, injected = {}) {
   deps.log('S2', `앵커 ${extracted.reduce((n, x) => n + x.anchors, 0)}개`);
   const prepared = profile.prepare(dir, { env: opts.env, log: deps.log });
   if (!prepared.ok) {
+    deps.log(prepared.stage, `실패 — ${prepared.violation.split('\n')[0]}`);
     writeStatus(dir, { stage: prepared.stage, result: 'failed', violations: [prepared.violation] });
     return { ok: false, violations: [prepared.violation] };
   }

@@ -133,15 +133,20 @@ export async function navigate(browser, url, { theme = null, width = 1440, heigh
   if (!/^https?:\/\//.test(url)) throw new Error('렌더 URL은 http 또는 https여야 함');
   await browser.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
   await browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme ?? 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' }] });
-  const assets = new Map(); const failures = []; const requests = new Map();
+  const assets = new Map(); const failures = []; const external = new Set(); const requests = new Map();
+  // 입력으로 고정한 것은 렌더 대상 origin 의 자산뿐이다. 다른 origin 자산(예: 데모용 외부 이미지)의 실패는
+  // 입력 결함이 아니므로 렌더를 멈추지 않고 external 로 남긴다.
+  const pageOrigin = new URL(url).origin;
+  const sameOrigin = (u) => { try { return new URL(u).origin === pageOrigin; } catch { return true; } };
+  const fail = (u, detail) => (sameOrigin(u) ? failures.push(`${detail} ${u}`) : external.add(`${detail} ${u}`));
   const offRequest = browser.on('Network.requestWillBeSent', ({ requestId, request }) => requests.set(requestId, request.url));
   const offFailed = browser.on('Network.loadingFailed', ({ requestId, canceled, errorText }) => {
     const failedUrl = requests.get(requestId) ?? requestId;
-    if (!canceled && !failedUrl.endsWith('/favicon.ico')) failures.push(`${errorText} ${failedUrl}`);
+    if (!canceled && !failedUrl.endsWith('/favicon.ico')) fail(failedUrl, errorText);
   });
   const off = browser.on('Network.responseReceived', ({ requestId, response, type }) => {
     if (response.url.endsWith('/favicon.ico')) return;
-    if (response.status >= 400) failures.push(`${response.status} ${response.url}`);
+    if (response.status >= 400) return fail(response.url, response.status);
     if (['Document', 'Stylesheet', 'Script', 'Font', 'Image'].includes(type)) assets.set(requestId, { url: response.url, type, etag: response.headers.etag ?? response.headers.ETag ?? null });
   });
   try {
@@ -174,6 +179,6 @@ export async function navigate(browser, url, { theme = null, width = 1440, heigh
       const hash = createHash('sha256'); for await (const chunk of response.body) hash.update(chunk);
       return { path, digest: hash.digest('hex') };
     }));
-    return { viewport: { width, height }, scale: 1, locale: 'en-US', theme, browser: browser.version, contentReady, assets: resources.sort((a, b) => a.path.localeCompare(b.path)) };
+    return { viewport: { width, height }, scale: 1, locale: 'en-US', theme, browser: browser.version, contentReady, assets: resources.sort((a, b) => a.path.localeCompare(b.path)), external: [...external].sort() };
   } finally { off(); offRequest(); offFailed(); }
 }
