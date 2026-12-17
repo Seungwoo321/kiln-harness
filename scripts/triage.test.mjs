@@ -41,7 +41,7 @@ function fakeAgent(script = {}) {
     const defaults = { scope: scopeOut(), interpret: draftOut(), critic: { findings: [finding('F-001', 'C1')] }, triage: { action: 'incremental', reason: '메모만 바뀜', impactIds: ['R1'] } };
     const body = script[stage]?.(n, spec) ?? defaults[stage];
     writeFileSync(join(spec.cwd, 'stages', { scope: 'scope.json', interpret: 'workplan.draft.json', critic: 'critic.json', triage: 'triage.json' }[stage]), JSON.stringify(body));
-    return { ok: true, status: { status: 'done', message: 'ok' }, tokens: 10, seconds: 1, costUsd: 0.01 };
+    return { ok: true, status: script.status?.(stage, n) ?? { status: 'done', message: 'ok' }, tokens: 10, seconds: 1, costUsd: 0.01 };
   };
   return { run, calls, count: (s) => calls.filter((c) => c.stage === s).length };
 }
@@ -150,6 +150,22 @@ test('skip 판정: 해석·비평을 부르지 않고 계획서의 입력 digest
   assert.deepEqual({ ...after, inputDigests: 0 }, { ...before, inputDigests: 0 });
   assert.equal(readJson(join(dir, 'run-status.json')).triage.action, 'skip');
   assert.equal(go(dir, agent).skipped, true); assert.equal(agent.count('triage'), 1);
+});
+
+test('증분 해석이 영향 목록이 좁다고 멈추면 입력 보강이 아니라 전면 재작성으로 넘어간다', () => {
+  const { dir, note } = fixture(); go(dir, fakeAgent());
+  writeFileSync(note, '# 메모\n- 일곱\n');
+  const agent = fakeAgent({
+    interpret: (n, spec) => (n === 1 ? baseDraft(spec) : draftOut()),
+    status: (stage, n) => (stage === 'interpret' && n === 1 ? { status: 'blocked', message: 'm', missingInputs: ['영향 항목에 C1 을 더해야 한다'] } : undefined),
+    critic: () => ({ findings: [] }),
+  });
+  const r = go(dir, agent);
+  assert.equal(r.ok, true); assert.equal(r.needsInput, undefined);
+  assert.equal(agent.count('interpret'), 2);
+  assert.ok(!agent.calls.find((c) => c.stage === 'interpret' && c.n === 2).prompt.includes('[증분 해석]')); // 두 번째는 전면 재작성
+  const t = readJson(join(dir, 'triage.json'));
+  assert.equal(t.action, 'incremental'); assert.ok(t.escalated);
 });
 
 test('triage 가 통과하지 못하면 전면 재작성으로 돌아가고 사유를 남긴다', () => {
