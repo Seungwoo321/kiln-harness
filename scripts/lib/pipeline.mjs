@@ -494,6 +494,8 @@ export function runPipeline(rawDir, opts = {}, injected = {}) {
         const kept = preservedViolations(prevPlan, g.value, inc.impactIds); // 증분 게이트: 영향 밖 항목은 그대로여야 한다
         return kept.length ? { violations: kept } : g;
       }, outFile: 'workplan.draft.json', ctx: { incremental: inc } });
+    // 증분 실행에서 멈춘 것은 입력 부족이 아니라 영향 목록이 좁았다는 신호다 — 전면 재작성으로 넘어간다.
+    if (ri.needsInput && inc) { fail('interpret', { attempts: ri.attempts, violations: ri.needsInput.map((m) => `증분 범위 부족: ${m}`) }); continue; }
     if (ri.needsInput) return needInput('interpret', ri);
     if (!ri.ok) { fail('interpret', ri); continue; }
     stats.interpret.result = 'passed';
@@ -501,6 +503,7 @@ export function runPipeline(rawDir, opts = {}, injected = {}) {
     writeFileSync(join(dir, 'stages', 'workplan.checked.json'), `${JSON.stringify(ri.value, null, 2)}\n`);
     const incCritic = inc && { scope: criticScope(prevPlan, ri.value, inc.impactIds), prev: inc.prev, previousRunId: inc.previousRunId };
     const rc = stage('critic', { gate: () => criticGate(dir, registry, ri.value, incCritic), outFile: 'critic.json', ctx: { incremental: incCritic } });
+    if (rc.needsInput && inc) { fail('critic', { attempts: rc.attempts, violations: rc.needsInput.map((m) => `증분 범위 부족: ${m}`) }); continue; }
     if (rc.needsInput) return needInput('critic', rc);
     if (!rc.ok) { fail('critic', rc); continue; }
     stats.critic.result = 'passed';
